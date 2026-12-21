@@ -12,24 +12,29 @@ end
 local _version = "1.6.66"
 local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/download/" .. _version .. "/main.lua"))()
 
-local SCRIPT_VERSION = "0"
+local SCRIPT_VERSION = "0.1"
 local VERSION_HISTORY = {
+	{
+		ver = "0.1",
+		tag = "TP Real + 25 st/s",
+		notes = "Cap de velocidade em 25 st/s, TP direto real nas moedas da fila sem re-voar, touch imediato e confirmação mais curta.",
+	},
 	{
 		ver = "0",
 		tag = "Base Natal",
-		notes = "Planejamento de rota em voo + TP direto em até 3 moedas próximas (até 8 studs), aba Version e stealth refinado.",
+		notes = "Planejamento de rota em voo + TP em cadeia, aba Version e stealth refinado.",
 	},
 }
 
 local State = {
 	Running = false,
-	Speed = 23.5,
-	TPRadius = 8.0,
-	MaxTPChain = 3,
-	ClusterRadius = 8.5,
+	Speed = 25.0,
+	TPRadius = 12.0,
+	MaxTPChain = 4,
+	ClusterRadius = 11.0,
 	Subterranean = false,
-	SubDepth = 4.2,
-	RiseOffset = 0.4,
+	SubDepth = 3.8,
+	RiseOffset = 0.2,
 	SizeX = 8,
 	SizeY = 8,
 	SizeZ = 8,
@@ -246,7 +251,7 @@ end
 
 local function refreshCoinsCache(force)
 	local now = os.clock()
-	if not force and (now - State.CacheTime < 0.25) and #State.CachedCoins > 0 then
+	if not force and (now - State.CacheTime < 0.12) and #State.CachedCoins > 0 then
 		return State.CachedCoins
 	end
 	local out = {}
@@ -288,11 +293,10 @@ local function hasNearbyRival(pos, radius)
 	return false
 end
 
--- Calcula a moeda principal e até MaxTPChain moedas vizinhas dentro de TPRadius
 local function planRouteFrom(originPos, forceRefresh)
 	local candidates = {}
 	local rivals = getRivals()
-	local speed = math.max(State.Speed, 15)
+	local speed = math.clamp(State.Speed, 15, 25)
 
 	for _, coin in ipairs(refreshCoinsCache(forceRefresh)) do
 		local part = isCoinValid(coin)
@@ -316,12 +320,12 @@ local function planRouteFrom(originPos, forceRefresh)
 		local penalty = 0
 		for _, rhrp in ipairs(rivals) do
 			local rETA = (item.pos - rhrp.Position).Magnitude / 20
-			if rETA < myETA + 0.35 then
-				penalty += (myETA - rETA + 0.5) * 24
+			if rETA < myETA + 0.25 then
+				penalty += (myETA - rETA + 0.4) * 18
 			end
 		end
 
-		local score = dist + penalty - math.min(neighbors, 5) * 6.0
+		local score = dist + penalty - math.min(neighbors, 6) * 7.5
 		if score < bestScore then
 			bestScore, bestItem = score, item
 		end
@@ -405,7 +409,6 @@ local function resetLighting()
 	State.TexturesCleared = false
 end
 
--- WindUI Natal 2026 (v0)
 local Window = WindUI:CreateWindow({
 	Title = "MM2 Natal 2026 • v" .. SCRIPT_VERSION,
 	Icon = "snowflake",
@@ -436,8 +439,8 @@ local statusPara = FarmTab:Paragraph({ Title = "Status", Desc = "Parado | Destin
 local infoPara = FarmTab:Paragraph({ Title = "Telemetria", Desc = "Fila: 0 | Noclip: OFF | Rivals: 0" })
 
 FarmTab:Toggle({
-	Title = "Iniciar Farm (Voo + TP em Cadeia)",
-	Desc = "Calcula até 3 moedas no trajeto e teleporta direto nelas",
+	Title = "Iniciar Farm (Voo + TP Real)",
+	Desc = "Planeja em voo e teleporta direto nas moedas encadeadas",
 	Value = false,
 	Callback = function(v)
 		State.Running = v
@@ -451,24 +454,31 @@ FarmTab:Toggle({
 })
 
 FarmTab:Slider({
-	Title = "Velocidade de Voo (st/s)",
+	Title = "Velocidade Máxima (st/s)",
 	Step = 0.5,
-	Value = { Min = 15, Max = 24.5, Default = State.Speed },
-	Callback = function(v) State.Speed = tonumber(v) or 23.5 end,
+	Value = { Min = 15, Max = 25, Default = State.Speed },
+	Callback = function(v) State.Speed = math.clamp(tonumber(v) or 25, 15, 25) end,
 })
 
 FarmTab:Slider({
-	Title = "Distância de TP em Cadeia (studs)",
+	Title = "Raio de TP em Cadeia (studs)",
 	Step = 0.5,
-	Value = { Min = 4, Max = 12, Default = State.TPRadius },
-	Callback = function(v) State.TPRadius = tonumber(v) or 8.0 end,
+	Value = { Min = 5, Max = 22, Default = State.TPRadius },
+	Callback = function(v) State.TPRadius = tonumber(v) or 12 end,
+})
+
+FarmTab:Slider({
+	Title = "Moedas na Fila (TP)",
+	Step = 1,
+	Value = { Min = 2, Max = 8, Default = State.MaxTPChain },
+	Callback = function(v) State.MaxTPChain = tonumber(v) or 4 end,
 })
 
 FarmTab:Slider({
 	Title = "Raio de Cluster (studs)",
 	Step = 0.5,
-	Value = { Min = 5, Max = 16, Default = State.ClusterRadius },
-	Callback = function(v) State.ClusterRadius = tonumber(v) or 8.5 end,
+	Value = { Min = 5, Max = 18, Default = State.ClusterRadius },
+	Callback = function(v) State.ClusterRadius = tonumber(v) or 11 end,
 })
 
 FarmTab:Toggle({
@@ -482,7 +492,7 @@ FarmTab:Slider({
 	Title = "Profundidade Subsolo (studs)",
 	Step = 0.5,
 	Value = { Min = 2.5, Max = 7.5, Default = State.SubDepth },
-	Callback = function(v) State.SubDepth = tonumber(v) or 4.2 end,
+	Callback = function(v) State.SubDepth = tonumber(v) or 3.8 end,
 })
 
 HitboxTab:Slider({ Title = "Hitbox X", Step = 1, Value = { Min = 1, Max = 60, Default = State.SizeX }, Callback = function(v) State.SizeX = v; applyHitboxAndNoclip() end })
@@ -564,28 +574,27 @@ addConn(RunService.Heartbeat:Connect(function(dt)
 	infoPara:SetDesc(string.format("%s | Noclip: %s (%s) | Rivals: %d", State.PlanText, isNoclipActive() and "ON" or "OFF", noclipReason(), State.RivalCount))
 end))
 
-local function collectCoinAt(coin, part, mapName, modeLabel, directTP, prevPos)
+local function collectCoinAt(coin, part, mapName, modeLabel, directTP)
 	if not coin or not part then return false end
 	local hrp, char = getHRP(), getChar()
 	if not hrp or not char then return false end
 
-	local useSub = State.Subterranean and hasNearbyRival(part.Position, 22)
+	local useSub = State.Subterranean and hasNearbyRival(part.Position, 20)
 	local baseY = (State.LockY and State.LockedY) or part.Position.Y
 	local targetY = baseY + State.OffsetY
 	local destPos = Vector3.new(part.Position.X, useSub and (targetY - State.SubDepth) or targetY, part.Position.Z)
 
 	if directTP then
-		local jumpDist = prevPos and (destPos - prevPos).Magnitude or (destPos - hrp.Position).Magnitude
 		State.Status = modeLabel
-		State.TargetText = string.format("%s.%s (TP %.1f)", mapName, coin.Name, jumpDist)
-		task.wait(math.clamp(jumpDist / 24.5, 0.07, 0.28))
-		setHRPPos(hrp, destPos)
+		State.TargetText = string.format("%s.%s (TP)", mapName, coin.Name)
+		setHRPPos(hrp, Vector3.new(part.Position.X, part.Position.Y + State.OffsetY + State.RiseOffset, part.Position.Z))
 	else
+		local speed = math.clamp(State.Speed, 15, 25)
 		local dist = (destPos - hrp.Position).Magnitude
 		State.Status = modeLabel
 		State.TargetText = string.format("%s.%s (%.1f)", mapName, coin.Name, dist)
 
-		local deadline = os.clock() + math.clamp(dist / math.max(State.Speed, 15) + 2.0, 0.6, 7.5)
+		local deadline = os.clock() + math.clamp(dist / speed + 1.5, 0.5, 6.0)
 		while State.Running and coin.Parent and os.clock() < deadline do
 			hrp = getHRP()
 			if not hrp then break end
@@ -593,7 +602,7 @@ local function collectCoinAt(coin, part, mapName, modeLabel, directTP, prevPos)
 			if not pNow then break end
 			part = pNow
 
-			useSub = State.Subterranean and hasNearbyRival(part.Position, 22)
+			useSub = State.Subterranean and hasNearbyRival(part.Position, 20)
 			baseY = (State.LockY and State.LockedY) or part.Position.Y
 			targetY = baseY + State.OffsetY
 			destPos = Vector3.new(part.Position.X, useSub and (targetY - State.SubDepth) or targetY, part.Position.Z)
@@ -602,9 +611,9 @@ local function collectCoinAt(coin, part, mapName, modeLabel, directTP, prevPos)
 			local d = delta.Magnitude
 			State.TargetText = string.format("%s.%s (%.1f)", mapName, coin.Name, d)
 
-			local step = State.Speed * 0.03
-			if d <= math.max(step, 1.5) then
-				setHRPPos(hrp, destPos)
+			local step = speed * 0.03
+			if d <= math.max(step, 3.0) then
+				setHRPPos(hrp, Vector3.new(part.Position.X, part.Position.Y + State.OffsetY + State.RiseOffset, part.Position.Z))
 				break
 			end
 			setHRPPos(hrp, hrp.Position + delta.Unit * step)
@@ -615,7 +624,7 @@ local function collectCoinAt(coin, part, mapName, modeLabel, directTP, prevPos)
 	if not State.Running or not coin.Parent then return false end
 
 	State.Status = "Coletando"
-	local deadline = os.clock() + 0.42
+	local deadline = os.clock() + 0.24
 	local collected = false
 
 	while State.Running and coin.Parent and os.clock() < deadline do
@@ -636,18 +645,11 @@ local function collectCoinAt(coin, part, mapName, modeLabel, directTP, prevPos)
 				if child:IsA("BasePart") then fireTouch(part, child) end
 			end
 		end
-		task.wait(0.06)
-	end
-
-	if useSub and State.Running then
-		hrp = getHRP()
-		if hrp then
-			setHRPPos(hrp, hrp.Position - Vector3.new(0, State.SubDepth, 0))
-		end
+		task.wait(0.035)
 	end
 
 	if coin.Parent and not collected and isCoinValid(coin) then
-		State.Cooldowns[coin] = os.clock() + 0.55
+		State.Cooldowns[coin] = os.clock() + 0.4
 	end
 	return collected
 end
@@ -655,12 +657,12 @@ end
 local farmThread = task.spawn(function()
 	while State.Alive do
 		if not State.Running then
-			task.wait(0.12)
+			task.wait(0.1)
 			continue
 		end
 		local hrp = getHRP()
 		if not hrp then
-			task.wait(0.2)
+			task.wait(0.15)
 			continue
 		end
 
@@ -673,7 +675,7 @@ local farmThread = task.spawn(function()
 			State.Status = "Buscando moedas"
 			State.TargetText = "Nenhum"
 			State.PlanText = "Fila: 0"
-			task.wait(0.12)
+			task.wait(0.1)
 			continue
 		end
 
@@ -685,11 +687,10 @@ local farmThread = task.spawn(function()
 			if not pNow then continue end
 
 			local mapName = (item.coin.Parent and item.coin.Parent.Parent and item.coin.Parent.Parent.Name) or "Mapa"
-			local prevPos = idx > 1 and plan[idx - 1].pos or nil
 			local isDirectTP = idx > 1
 			local modeLabel = isDirectTP and ("TP " .. idx .. "/" .. #plan) or "Voando"
 
-			collectCoinAt(item.coin, pNow, mapName, modeLabel, isDirectTP, prevPos)
+			collectCoinAt(item.coin, pNow, mapName, modeLabel, isDirectTP)
 			State.PlanText = string.format("Fila: %d", math.max(#plan - idx, 0))
 		end
 	end
