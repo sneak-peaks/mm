@@ -13,7 +13,7 @@ local _version = "1.6.66"
 local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/download/" .. _version .. "/main.lua"))()
 
 local SCRIPT_VERSION = "0.3Experimental"
-local STABLE_RAW_URL = "" -- Opcional: raw da 0.3stable para retorno rápido
+local STABLE_RAW_URL = "https://raw.githubusercontent.com/sneak-peaks/mm/refs/heads/main/experimental.lua" -- Opcional: raw da 0.3stable para retorno rápido
 
 local VERSION_HISTORY = {
 	{
