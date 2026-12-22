@@ -12,19 +12,24 @@ end
 local _version = "1.6.66"
 local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/download/" .. _version .. "/main.lua"))()
 
-local SCRIPT_VERSION = "0.3Experimental"
-local STABLE_RAW_URL = "https://raw.githubusercontent.com/sneak-peaks/mm/refs/heads/main/experimental.lua" -- Opcional: raw da 0.3stable para retorno rápido
+local SCRIPT_VERSION = "0.3Experimental-Hybrid"
+local STABLE_RAW_URL = ""
 
 local VERSION_HISTORY = {
 	{
+		ver = "0.3Experimental-Hybrid",
+		tag = "Align + TP Orçamento",
+		notes = "Combina AlignPosition no trajeto com TP curto controlado por janela de tempo (dd/dt) e snipe ao lado.",
+	},
+	{
 		ver = "0.3Experimental",
 		tag = "AlignPosition Engine",
-		notes = "Substitui o avanço por CFrame no trajeto por AlignPosition + Attachment no HRP (MaxVelocity <= 24.5 st/s), mantendo Noclip, Snipe ao lado e cleanup.",
+		notes = "Trajeto por AlignPosition sem CFrame no meio do caminho.",
 	},
 	{
 		ver = "0.3stable",
 		tag = "Matemática Pura + Snipe",
-		notes = "Orçamento de distância por tempo (d = v * dt <= 24.5 st/s), TP só dentro do limite seguro e checagem contínua ao lado.",
+		notes = "Orçamento de distância por tempo e checagem contínua de moedas próximas.",
 	},
 }
 
@@ -35,6 +40,7 @@ local State = {
 	OpportunityRadius = 5.5,
 	MaxTPChain = 4,
 	ClusterRadius = 11.0,
+	WindowSeconds = 0.35,
 	Subterranean = false,
 	SubDepth = 3.8,
 	RiseOffset = 0.2,
@@ -66,6 +72,8 @@ local State = {
 	RootAttachment = nil,
 	AlignPos = nil,
 	AlignAnchor = nil,
+	LastSamplePos = nil,
+	LastSampleTime = os.clock(),
 	Connections = {},
 	Alive = true,
 	CacheTime = 0,
@@ -73,18 +81,11 @@ local State = {
 	LastCleanup = 0,
 }
 
-local function addConn(conn)
-	if conn then table.insert(State.Connections, conn) end
-	return conn
-end
-
+local function addConn(conn) if conn then table.insert(State.Connections, conn) end; return conn end
 local function getChar() return LocalPlayer.Character end
 local function getHRP(c) c = c or getChar(); return c and c:FindFirstChild("HumanoidRootPart") end
 local function getHum(c) c = c or getChar(); return c and c:FindFirstChildOfClass("Humanoid") end
-
-local function isNoclipActive()
-	return State.Running or State.UseHRP or State.Subterranean
-end
+local function isNoclipActive() return State.Running or State.UseHRP or State.Subterranean end
 
 local function noclipReason()
 	local t = {}
@@ -107,9 +108,9 @@ local function captureOriginals(char)
 end
 
 local function destroyAlign()
-	if State.AlignPos then pcall(function() State.AlignPos:Destroy() end) State.AlignPos = nil end
-	if State.RootAttachment then pcall(function() State.RootAttachment:Destroy() end) State.RootAttachment = nil end
-	if State.AlignAnchor then pcall(function() State.AlignAnchor:Destroy() end) State.AlignAnchor = nil end
+	if State.AlignPos then pcall(function() State.AlignPos:Destroy() end); State.AlignPos = nil end
+	if State.RootAttachment then pcall(function() State.RootAttachment:Destroy() end); State.RootAttachment = nil end
+	if State.AlignAnchor then pcall(function() State.AlignAnchor:Destroy() end); State.AlignAnchor = nil end
 end
 
 local function destroyHelpers()
@@ -125,10 +126,7 @@ local function ensureAlign(hrp, pos)
 	if not State.AlignAnchor or not State.AlignAnchor.Parent then
 		local anchor = Instance.new("Part")
 		anchor.Name = "ExpAlignTarget"
-		anchor.Anchored = true
-		anchor.CanCollide = false
-		anchor.CanTouch = false
-		anchor.CanQuery = false
+		anchor.Anchored, anchor.CanCollide, anchor.CanTouch, anchor.CanQuery = true, false, false, false
 		anchor.Transparency = 1
 		anchor.Size = Vector3.new(0.2, 0.2, 0.2)
 		anchor.CFrame = CFrame.new(pos)
@@ -142,17 +140,14 @@ local function ensureAlign(hrp, pos)
 
 		local align = Instance.new("AlignPosition")
 		align.Mode = Enum.PositionAlignmentMode.TwoAttachment
-		align.Attachment0 = attRoot
-		align.Attachment1 = attTarget
+		align.Attachment0, align.Attachment1 = attRoot, attTarget
 		align.RigidityEnabled = false
-		align.MaxForce = 55000
-		align.Responsiveness = 45
+		align.MaxForce = 65000
+		align.Responsiveness = 50
 		align.MaxVelocity = math.clamp(State.Speed, 15, 24.5)
 		align.Parent = hrp
 
-		State.AlignAnchor = anchor
-		State.RootAttachment = attRoot
-		State.AlignPos = align
+		State.AlignAnchor, State.RootAttachment, State.AlignPos = anchor, attRoot, align
 	else
 		State.AlignAnchor.CFrame = CFrame.new(pos)
 		if State.AlignPos then
@@ -163,9 +158,7 @@ local function ensureAlign(hrp, pos)
 end
 
 local function setAlignEnabled(enabled)
-	if State.AlignPos then
-		State.AlignPos.Enabled = enabled
-	end
+	if State.AlignPos then State.AlignPos.Enabled = enabled end
 end
 
 local function ensureExtra(char, hrp)
@@ -180,7 +173,6 @@ local function ensureExtra(char, hrp)
 		p.Transparency = State.ShowBox and 0.65 or 1
 		p.CFrame = hrp.CFrame
 		p.Parent = char
-
 		local w = Instance.new("WeldConstraint")
 		w.Part0, w.Part1, w.Parent = hrp, p, p
 		State.ExtraPart, State.ExtraWeld = p, w
@@ -202,7 +194,6 @@ local function ensureGround(char, hrp)
 		g.CanCollide = (not noclip) and State.AutoY
 		g.CFrame = hrp.CFrame * CFrame.new(0, -3.2, 0)
 		g.Parent = char
-
 		local w = Instance.new("WeldConstraint")
 		w.Part0, w.Part1, w.Parent = hrp, g, g
 		State.GroundPart, State.GroundWeld = g, w
@@ -216,7 +207,6 @@ local function applyHitboxAndNoclip()
 	if not char then return end
 	local hrp, hum = getHRP(char), getHum(char)
 	if not hrp or not hum then return end
-
 	captureOriginals(char)
 	local noclip = isNoclipActive()
 
@@ -229,47 +219,26 @@ local function applyHitboxAndNoclip()
 	end
 	hrp.CanTouch = true
 
-	if State.UseExtra then
-		ensureExtra(char, hrp)
-	elseif State.ExtraPart then
-		pcall(function() State.ExtraPart:Destroy() end)
-		State.ExtraPart, State.ExtraWeld = nil, nil
-	end
+	if State.UseExtra then ensureExtra(char, hrp)
+	elseif State.ExtraPart then pcall(function() State.ExtraPart:Destroy() end); State.ExtraPart, State.ExtraWeld = nil, nil end
 
 	for part, origSize in pairs(State.OrigSizes) do
 		if part and part.Parent and part ~= hrp and part:IsA("BasePart") then
-			if State.UseBody then
-				local scale = math.clamp(math.max(State.SizeX, State.SizeZ) / 8, 1, 3.5)
-				part.Size = origSize * scale
-			else
-				part.Size = origSize
-			end
+			part.Size = State.UseBody and (origSize * math.clamp(math.max(State.SizeX, State.SizeZ) / 8, 1, 3.5)) or origSize
 		end
 	end
 
-	if State.AutoY or State.LockY then
-		ensureGround(char, hrp)
-	elseif State.GroundPart then
-		pcall(function() State.GroundPart:Destroy() end)
-		State.GroundPart, State.GroundWeld = nil, nil
-	end
+	if State.AutoY or State.LockY then ensureGround(char, hrp)
+	elseif State.GroundPart then pcall(function() State.GroundPart:Destroy() end); State.GroundPart, State.GroundWeld = nil, nil end
 
 	for _, d in ipairs(char:GetDescendants()) do
 		if d:IsA("BasePart") then
-			if d == State.ExtraPart then
-				d.CanCollide, d.CanTouch = false, true
-			elseif d == State.GroundPart then
-				d.CanCollide = (not noclip) and State.AutoY
-			else
-				d.CanCollide = (not noclip) and (State.OrigParts[d] == true)
-				d.CanTouch = true
-			end
+			if d == State.ExtraPart then d.CanCollide, d.CanTouch = false, true
+			elseif d == State.GroundPart then d.CanCollide = (not noclip) and State.AutoY
+			else d.CanCollide = (not noclip) and (State.OrigParts[d] == true); d.CanTouch = true end
 		end
 	end
-
-	if not noclip and State.OrigHipHeight then
-		hum.HipHeight = State.OrigHipHeight
-	end
+	if not noclip and State.OrigHipHeight then hum.HipHeight = State.OrigHipHeight end
 end
 
 local function restoreHitbox()
@@ -286,9 +255,7 @@ local function restoreHitbox()
 		end
 	end
 	for part, col in pairs(State.OrigParts) do
-		if part and part.Parent and part:IsA("BasePart") then
-			part.CanCollide, part.CanTouch = col, true
-		end
+		if part and part.Parent and part:IsA("BasePart") then part.CanCollide, part.CanTouch = col, true end
 	end
 end
 
@@ -316,29 +283,22 @@ local function pruneCooldowns()
 	if now - State.LastCleanup < 4.0 then return end
 	State.LastCleanup = now
 	for coin, exp in pairs(State.Cooldowns) do
-		if not coin.Parent or now >= exp then
-			State.Cooldowns[coin] = nil
-		end
+		if not coin.Parent or now >= exp then State.Cooldowns[coin] = nil end
 	end
 end
 
 local function refreshCoinsCache(force)
 	local now = os.clock()
-	if not force and (now - State.CacheTime < 0.08) and #State.CachedCoins > 0 then
-		return State.CachedCoins
-	end
+	if not force and (now - State.CacheTime < 0.08) and #State.CachedCoins > 0 then return State.CachedCoins end
 	local out = {}
 	for _, obj in ipairs(workspace:GetDescendants()) do
 		if obj.Name == "CoinContainer" then
 			for _, coin in ipairs(obj:GetChildren()) do
-				if coin.Name == "Coin_Server" then
-					table.insert(out, coin)
-				end
+				if coin.Name == "Coin_Server" then table.insert(out, coin) end
 			end
 		end
 	end
-	State.CachedCoins = out
-	State.CacheTime = now
+	State.CachedCoins, State.CacheTime = out, now
 	return out
 end
 
@@ -358,9 +318,7 @@ local function hasNearbyRival(pos, radius)
 	for _, plr in ipairs(Players:GetPlayers()) do
 		if plr ~= LocalPlayer and plr.Character then
 			local rhrp = plr.Character:FindFirstChild("HumanoidRootPart")
-			if rhrp and (rhrp.Position - pos).Magnitude <= radius then
-				return true
-			end
+			if rhrp and (rhrp.Position - pos).Magnitude <= radius then return true end
 		end
 	end
 	return false
@@ -373,9 +331,7 @@ local function findOpportunityCoin(myPos, excludeCoin, maxDist)
 			local part = isCoinValid(coin)
 			if part then
 				local d = (part.Position - myPos).Magnitude
-				if d <= bestD then
-					bestD, bestCoin, bestPart = d, coin, part
-				end
+				if d <= bestD then bestD, bestCoin, bestPart = d, coin, part end
 			end
 		end
 	end
@@ -383,57 +339,37 @@ local function findOpportunityCoin(myPos, excludeCoin, maxDist)
 end
 
 local function planRouteFrom(originPos, forceRefresh)
-	local candidates = {}
-	local rivals = getRivals()
+	local candidates, rivals = {}, getRivals()
 	local speed = math.clamp(State.Speed, 15, 24.5)
-
 	for _, coin in ipairs(refreshCoinsCache(forceRefresh)) do
 		local part = isCoinValid(coin)
-		if part then
-			table.insert(candidates, { coin = coin, part = part, pos = part.Position })
-		end
+		if part then table.insert(candidates, { coin = coin, part = part, pos = part.Position }) end
 	end
-
 	local bestItem, bestScore = nil, math.huge
 	for i, item in ipairs(candidates) do
 		local dist = (item.pos - originPos).Magnitude
 		local myETA = dist / speed
-
 		local neighbors = 0
 		for j, other in ipairs(candidates) do
-			if i ~= j and (other.pos - item.pos).Magnitude <= State.ClusterRadius then
-				neighbors += 1
-			end
+			if i ~= j and (other.pos - item.pos).Magnitude <= State.ClusterRadius then neighbors += 1 end
 		end
-
 		local penalty = 0
 		for _, rhrp in ipairs(rivals) do
 			local rETA = (item.pos - rhrp.Position).Magnitude / 20
-			if rETA < myETA + 0.25 then
-				penalty += (myETA - rETA + 0.4) * 18
-			end
+			if rETA < myETA + 0.25 then penalty += (myETA - rETA + 0.4) * 18 end
 		end
-
 		local score = dist + penalty - math.min(neighbors, 6) * 7.5
-		if score < bestScore then
-			bestScore, bestItem = score, item
-		end
+		if score < bestScore then bestScore, bestItem = score, item end
 	end
-
 	if not bestItem then return {} end
 
-	local plan = { bestItem }
-	local used = { [bestItem.coin] = true }
-	local anchorPos = bestItem.pos
-
+	local plan, used, anchorPos = { bestItem }, { [bestItem.coin] = true }, bestItem.pos
 	while #plan < State.MaxTPChain do
 		local nextBest, nextDist = nil, State.TPRadius
 		for _, item in ipairs(candidates) do
 			if not used[item.coin] then
 				local d = (item.pos - anchorPos).Magnitude
-				if d <= nextDist then
-					nextDist, nextBest = d, item
-				end
+				if d <= nextDist then nextDist, nextBest = d, item end
 			end
 		end
 		if not nextBest then break end
@@ -441,7 +377,6 @@ local function planRouteFrom(originPos, forceRefresh)
 		anchorPos = nextBest.pos
 		table.insert(plan, nextBest)
 	end
-
 	return plan
 end
 
@@ -449,11 +384,37 @@ local function fireTouch(a, b)
 	if not a or not b then return end
 	pcall(function() a.CanTouch = true; b.CanTouch = true end)
 	if typeof(firetouchinterest) == "function" then
-		pcall(firetouchinterest, a, b, 0)
-		pcall(firetouchinterest, b, a, 0)
-		pcall(firetouchinterest, a, b, 1)
-		pcall(firetouchinterest, b, a, 1)
+		pcall(firetouchinterest, a, b, 0); pcall(firetouchinterest, b, a, 0)
+		pcall(firetouchinterest, a, b, 1); pcall(firetouchinterest, b, a, 1)
 	end
+end
+
+-- Calcula dd horizontal (ignora Y) e checa se o salto cabe no orçamento de janela
+local function canBudgetTP(hrp, destPos)
+	if not State.LastSamplePos then return false end
+	local now = os.clock()
+	local dt = math.max(now - State.LastSampleTime, 0.02)
+	local dx = destPos.X - hrp.Position.X
+	local dz = destPos.Z - hrp.Position.Z
+	local dd = math.sqrt(dx * dx + dz * dz)
+	if dd > State.TPRadius then return false end
+
+	local speed = math.clamp(State.Speed, 15, 24.5)
+	local requiredDt = dd / speed
+	if dt < math.min(requiredDt, State.WindowSeconds) then
+		task.wait(math.clamp(requiredDt - dt, 0.01, 0.25))
+	end
+	return true
+end
+
+local function applyTPBudgeted(hrp, destPos)
+	setAlignEnabled(false)
+	hrp.Anchored = false
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.AssemblyAngularVelocity = Vector3.zero
+	hrp.CFrame = CFrame.new(destPos) * hrp.CFrame.Rotation
+	State.LastSamplePos = destPos
+	State.LastSampleTime = os.clock()
 end
 
 local function applyTexturesOff()
@@ -464,10 +425,8 @@ local function applyTexturesOff()
 		}
 	end
 	Lighting.Brightness, Lighting.ClockTime, Lighting.FogEnd = 2, 14, 100000
-	Lighting.Ambient = Color3.fromRGB(150, 150, 150)
-	Lighting.OutdoorAmbient = Color3.fromRGB(150, 150, 150)
+	Lighting.Ambient, Lighting.OutdoorAmbient = Color3.fromRGB(150, 150, 150), Color3.fromRGB(150, 150, 150)
 	Lighting.GlobalShadows = false
-
 	for _, d in ipairs(workspace:GetDescendants()) do
 		if d:IsA("Decal") or d:IsA("Texture") or d:IsA("SurfaceAppearance") or d:IsA("Highlight") then
 			pcall(function() d:Destroy() end)
@@ -500,19 +459,9 @@ local Window = WindUI:CreateWindow({
 	Theme = "Dark",
 	Acrylic = false,
 	SideBarWidth = 165,
-	OpenButton = {
-		Title = "EXP " .. SCRIPT_VERSION,
-		Icon = "flask-conical",
-		CornerRadius = UDim.new(0, 10),
-		StrokeThickness = 1.5,
-		Color = ColorSequence.new(Color3.fromRGB(217, 119, 6), Color3.fromRGB(220, 38, 38)),
-	},
 })
 
-Window:Tag({ Title = "EXPERIMENTAL", Color = Color3.fromRGB(217, 119, 6) })
-Window:Tag({ Title = SCRIPT_VERSION, Color = Color3.fromRGB(220, 38, 38) })
-
-local FarmTab = Window:Tab({ Title = "Farm & Align", Icon = "sparkles" })
+local FarmTab = Window:Tab({ Title = "Farm & Hybrid", Icon = "sparkles" })
 local HitboxTab = Window:Tab({ Title = "Hitbox & Y", Icon = "box" })
 local VisualTab = Window:Tab({ Title = "Texturas", Icon = "sun" })
 local VersionTab = Window:Tab({ Title = "Version Experimental", Icon = "flask-conical" })
@@ -521,150 +470,70 @@ local statusPara = FarmTab:Paragraph({ Title = "Status", Desc = "Parado | Destin
 local infoPara = FarmTab:Paragraph({ Title = "Telemetria", Desc = "Fila: 0 | Noclip: OFF | Rivals: 0" })
 
 FarmTab:Toggle({
-	Title = "Iniciar Farm (AlignPosition)",
-	Desc = "Puxa o HRP por constraint física sem CFrame no trajeto",
+	Title = "Iniciar Farm (Align + TP Orçamento)",
 	Value = false,
 	Callback = function(v)
 		State.Running = v
 		State.Status = v and "Farm ativo" or "Parado"
-		if not v then
-			State.TargetText = "Nenhum"
-			State.PlanText = "Fila: 0"
-			setAlignEnabled(false)
-		end
+		if not v then setAlignEnabled(false); State.TargetText = "Nenhum"; State.PlanText = "Fila: 0" end
 		applyHitboxAndNoclip()
 	end,
 })
 
-FarmTab:Slider({
-	Title = "MaxVelocity Align (st/s)",
-	Step = 0.5,
-	Value = { Min = 15, Max = 24.5, Default = State.Speed },
-	Callback = function(v)
-		State.Speed = math.clamp(tonumber(v) or 24, 15, 24.5)
-		if State.AlignPos then State.AlignPos.MaxVelocity = State.Speed end
-	end,
-})
-
-FarmTab:Slider({
-	Title = "Raio Salto Curto (studs)",
-	Step = 0.5,
-	Value = { Min = 4, Max = 11, Default = State.TPRadius },
-	Callback = function(v) State.TPRadius = tonumber(v) or 7.5 end,
-})
-
-FarmTab:Slider({
-	Title = "Raio Snipe ao Lado (studs)",
-	Step = 0.5,
-	Value = { Min = 3, Max = 10, Default = State.OpportunityRadius },
-	Callback = function(v) State.OpportunityRadius = tonumber(v) or 5.5 end,
-})
-
-FarmTab:Slider({
-	Title = "Moedas na Fila",
-	Step = 1,
-	Value = { Min = 2, Max = 8, Default = State.MaxTPChain },
-	Callback = function(v) State.MaxTPChain = tonumber(v) or 4 end,
-})
-
-FarmTab:Slider({
-	Title = "Raio de Cluster (studs)",
-	Step = 0.5,
-	Value = { Min = 5, Max = 18, Default = State.ClusterRadius },
-	Callback = function(v) State.ClusterRadius = tonumber(v) or 11 end,
-})
-
-FarmTab:Toggle({
-	Title = "Subsolo Inteligente (Só com Rival Perto)",
-	Value = State.Subterranean,
-	Callback = function(v) State.Subterranean = v; applyHitboxAndNoclip() end,
-})
-
-FarmTab:Slider({
-	Title = "Profundidade Subsolo (studs)",
-	Step = 0.5,
-	Value = { Min = 2.5, Max = 7.5, Default = State.SubDepth },
-	Callback = function(v) State.SubDepth = tonumber(v) or 3.8 end,
-})
+FarmTab:Slider({ Title = "Velocidade Máxima (st/s)", Step = 0.5, Value = { Min = 15, Max = 24.5, Default = State.Speed }, Callback = function(v) State.Speed = math.clamp(tonumber(v) or 24, 15, 24.5) end })
+FarmTab:Slider({ Title = "Raio TP Orçamento (studs)", Step = 0.5, Value = { Min = 4, Max = 11, Default = State.TPRadius }, Callback = function(v) State.TPRadius = tonumber(v) or 7.5 end })
+FarmTab:Slider({ Title = "Raio Snipe ao Lado (studs)", Step = 0.5, Value = { Min = 3, Max = 10, Default = State.OpportunityRadius }, Callback = function(v) State.OpportunityRadius = tonumber(v) or 5.5 end })
+FarmTab:Slider({ Title = "Janela de Amostra (s)", Step = 0.05, Value = { Min = 0.15, Max = 0.8, Default = State.WindowSeconds }, Callback = function(v) State.WindowSeconds = tonumber(v) or 0.35 end })
+FarmTab:Toggle({ Title = "Subsolo Inteligente", Value = State.Subterranean, Callback = function(v) State.Subterranean = v; applyHitboxAndNoclip() end })
 
 HitboxTab:Slider({ Title = "Hitbox X", Step = 1, Value = { Min = 1, Max = 60, Default = State.SizeX }, Callback = function(v) State.SizeX = v; applyHitboxAndNoclip() end })
 HitboxTab:Slider({ Title = "Hitbox Y", Step = 1, Value = { Min = 1, Max = 60, Default = State.SizeY }, Callback = function(v) State.SizeY = v; applyHitboxAndNoclip() end })
 HitboxTab:Slider({ Title = "Hitbox Z", Step = 1, Value = { Min = 1, Max = 60, Default = State.SizeZ }, Callback = function(v) State.SizeZ = v; applyHitboxAndNoclip() end })
-
 HitboxTab:Toggle({ Title = "HRP (Ativa Noclip)", Value = false, Callback = function(v) State.UseHRP = v; applyHitboxAndNoclip() end })
 HitboxTab:Toggle({ Title = "Extra (WeldConstraint)", Value = false, Callback = function(v) State.UseExtra = v; applyHitboxAndNoclip() end })
 HitboxTab:Toggle({ Title = "Corpo Proporcional", Value = false, Callback = function(v) State.UseBody = v; applyHitboxAndNoclip() end })
 HitboxTab:Toggle({ Title = "Mostrar Caixa", Value = false, Callback = function(v) State.ShowBox = v; applyHitboxAndNoclip() end })
-
-HitboxTab:Slider({ Title = "Offset Y", Step = 0.5, Value = { Min = -20, Max = 20, Default = State.OffsetY }, Callback = function(v) State.OffsetY = v end })
-HitboxTab:Toggle({ Title = "Auto Y", Value = false, Callback = function(v) State.AutoY = v; applyHitboxAndNoclip() end })
-HitboxTab:Toggle({ Title = "Travar Y", Value = false, Callback = function(v)
-	State.LockY = v
-	if v then
-		local hrp = getHRP()
-		State.LockedY = hrp and hrp.Position.Y or 0
-	end
-	applyHitboxAndNoclip()
-end })
-
-HitboxTab:Button({ Title = "Pegar Y Atual / Aplicar", Callback = function()
-	local hrp = getHRP()
-	if hrp then
-		State.LockedY = hrp.Position.Y
-		State.LockY = true
-		applyHitboxAndNoclip()
-	end
-end })
-
 HitboxTab:Button({ Title = "Restaurar Hitbox", Callback = function() restoreHitbox() end })
 
 VisualTab:Button({ Title = "Sem Texturas (Claro)", Callback = function() applyTexturesOff() end })
 VisualTab:Button({ Title = "Resetar Iluminação", Callback = function() resetLighting() end })
 
-VersionTab:Paragraph({
-	Title = "Ramo Experimental: " .. SCRIPT_VERSION,
-	Desc = "Testes de física sem CFrame no trajeto.",
-})
-
+VersionTab:Paragraph({ Title = "Ramo Experimental: " .. SCRIPT_VERSION, Desc = "AlignPosition + TP controlado por janela horizontal." })
 for _, item in ipairs(VERSION_HISTORY) do
-	VersionTab:Paragraph({
-		Title = item.ver .. " • " .. item.tag,
-		Desc = item.notes,
-	})
+	VersionTab:Paragraph({ Title = item.ver .. " • " .. item.tag, Desc = item.notes })
 end
-
 VersionTab:Button({
 	Title = "Voltar para 0.3stable (Raw)",
 	Callback = function()
-		if STABLE_RAW_URL == "" then
-			WindUI:Notify({ Title = "0.3stable não configurada", Content = "Defina STABLE_RAW_URL no topo para voltar com 1 clique.", Duration = 3.5 })
-			return
-		end
+		if STABLE_RAW_URL == "" then return end
 		pcall(function() loadstring(game:HttpGet(STABLE_RAW_URL .. "?t=" .. tostring(os.time())))() end)
 	end,
 })
 
 addConn(LocalPlayer.CharacterAdded:Connect(function(char)
 	State.OrigParts, State.OrigSizes, State.OrigHipHeight = {}, {}, nil
+	State.LastSamplePos = nil
 	destroyHelpers()
 	task.wait(0.35)
 	captureOriginals(char)
 	applyHitboxAndNoclip()
 end))
 
-if LocalPlayer.Character then captureOriginals(LocalPlayer.Character) end
+if LocalPlayer.Character then
+	captureOriginals(LocalPlayer.Character)
+	local h = getHRP()
+	if h then State.LastSamplePos = h.Position end
+end
 
 addConn(RunService.Heartbeat:Connect(function()
 	if not State.Alive then return end
 	local char, hrp = getChar(), getHRP()
 	if not char or not hrp then return end
-
 	if isNoclipActive() then
 		for _, d in ipairs(char:GetDescendants()) do
 			if d:IsA("BasePart") and d ~= State.GroundPart then d.CanCollide = false end
 		end
 	end
-
 	statusPara:SetDesc(string.format("%s | Destino: %s", State.Status, State.TargetText))
 	infoPara:SetDesc(string.format("%s | Noclip: %s (%s) | Rivals: %d", State.PlanText, isNoclipActive() and "ON" or "OFF", noclipReason(), State.RivalCount))
 end))
@@ -672,77 +541,71 @@ end))
 local function touchCoinBrief(coin, part)
 	local char, hrp = getChar(), getHRP()
 	if not char or not hrp or not coin or not part then return false end
-	local deadline = os.clock() + 0.25
+	local deadline = os.clock() + 0.24
 	local collected = false
-
 	while State.Running and coin.Parent and os.clock() < deadline do
 		char, hrp = getChar(), getHRP()
 		if not char or not hrp then break end
 		local pNow = isCoinValid(coin)
-		if not pNow then
-			collected = true
-			break
-		end
+		if not pNow then collected = true; break end
 		part = pNow
-
-		ensureAlign(hrp, Vector3.new(part.Position.X, part.Position.Y + State.OffsetY + State.RiseOffset, part.Position.Z))
 		fireTouch(part, hrp)
 		if State.ExtraPart then fireTouch(part, State.ExtraPart) end
-		if State.UseBody then
-			for _, child in ipairs(char:GetChildren()) do
-				if child:IsA("BasePart") then fireTouch(part, child) end
-			end
-		end
 		task.wait(0.035)
 	end
-
-	if coin.Parent and not collected and isCoinValid(coin) then
-		State.Cooldowns[coin] = os.clock() + 0.45
-	end
+	if coin.Parent and not collected and isCoinValid(coin) then State.Cooldowns[coin] = os.clock() + 0.45 end
 	return collected
 end
 
-local function collectCoinAlign(coin, part, mapName, modeLabel)
+local function collectCoinHybrid(coin, part, mapName, modeLabel, allowTP)
 	if not coin or not part then return false end
 	local hrp = getHRP()
 	if not hrp then return false end
+	if not State.LastSamplePos then State.LastSamplePos = hrp.Position; State.LastSampleTime = os.clock() end
 
 	local speed = math.clamp(State.Speed, 15, 24.5)
 	local useSub = State.Subterranean and hasNearbyRival(part.Position, 20)
-	local baseY = (State.LockY and State.LockedY) or part.Position.Y
-	local targetY = baseY + State.OffsetY
-	local destPos = Vector3.new(part.Position.X, useSub and (targetY - State.SubDepth) or targetY, part.Position.Z)
+	local collectPos = Vector3.new(part.Position.X, part.Position.Y + State.OffsetY + State.RiseOffset, part.Position.Z)
+	local destPos = Vector3.new(part.Position.X, useSub and (collectPos.Y - State.SubDepth) or collectPos.Y, part.Position.Z)
 
-	ensureAlign(hrp, destPos)
-	local dist = (destPos - hrp.Position).Magnitude
-	local deadline = os.clock() + math.clamp(dist / speed + 1.8, 0.5, 8.0)
-
-	while State.Running and coin.Parent and os.clock() < deadline do
-		hrp = getHRP()
-		if not hrp then break end
-		local pNow = isCoinValid(coin)
-		if not pNow then break end
-		part = pNow
-
-		local oppCoin, oppPart = findOpportunityCoin(hrp.Position, coin, State.OpportunityRadius)
-		if oppCoin and oppPart then
-			State.Status = "Snipe Align"
-			ensureAlign(hrp, Vector3.new(oppPart.Position.X, oppPart.Position.Y + State.OffsetY + State.RiseOffset, oppPart.Position.Z))
-			task.wait(0.08)
-			touchCoinBrief(oppCoin, oppPart)
-		end
-
-		useSub = State.Subterranean and hasNearbyRival(part.Position, 20)
-		baseY = (State.LockY and State.LockedY) or part.Position.Y
-		targetY = baseY + State.OffsetY
-		destPos = Vector3.new(part.Position.X, useSub and (targetY - State.SubDepth) or targetY, part.Position.Z)
+	if allowTP and canBudgetTP(hrp, collectPos) then
+		State.Status = "TP " .. modeLabel
+		State.TargetText = string.format("%s.%s (TP)", mapName, coin.Name)
+		applyTPBudgeted(hrp, collectPos)
+	else
 		ensureAlign(hrp, destPos)
+		local dist = (destPos - hrp.Position).Magnitude
+		local deadline = os.clock() + math.clamp(dist / speed + 1.8, 0.5, 8.0)
+		while State.Running and coin.Parent and os.clock() < deadline do
+			hrp = getHRP()
+			if not hrp then break end
+			local pNow = isCoinValid(coin)
+			if not pNow then break end
+			part = pNow
 
-		local d = (destPos - hrp.Position).Magnitude
-		State.Status = modeLabel
-		State.TargetText = string.format("%s.%s (%.1f)", mapName, coin.Name, d)
-		if d <= 3.2 then break end
-		task.wait(0.03)
+			local oppCoin, oppPart = findOpportunityCoin(hrp.Position, coin, State.OpportunityRadius)
+			if oppCoin and oppPart then
+				local oppPos = Vector3.new(oppPart.Position.X, oppPart.Position.Y + State.OffsetY + State.RiseOffset, oppPart.Position.Z)
+				if canBudgetTP(hrp, oppPos) then
+					State.Status = "Snipe TP"
+					applyTPBudgeted(hrp, oppPos)
+					touchCoinBrief(oppCoin, oppPart)
+				end
+			end
+
+			useSub = State.Subterranean and hasNearbyRival(part.Position, 20)
+			destPos = Vector3.new(part.Position.X, part.Position.Y + State.OffsetY + (useSub and -State.SubDepth or State.RiseOffset), part.Position.Z)
+			ensureAlign(hrp, destPos)
+
+			local d = (destPos - hrp.Position).Magnitude
+			State.Status = modeLabel
+			State.TargetText = string.format("%s.%s (%.1f)", mapName, coin.Name, d)
+			if d <= 3.2 then break end
+			task.wait(0.03)
+		end
+		setAlignEnabled(false)
+		State.LastSamplePos = hrp.Position
+		State.LastSampleTime = os.clock()
 	end
 
 	if not State.Running or not coin.Parent then return false end
@@ -753,35 +616,22 @@ end
 local farmThread = task.spawn(function()
 	while State.Alive do
 		pruneCooldowns()
-		if not State.Running then
-			setAlignEnabled(false)
-			task.wait(0.12)
-			continue
-		end
+		if not State.Running then setAlignEnabled(false); task.wait(0.12); continue end
 		local hrp = getHRP()
-		if not hrp then
-			task.wait(0.15)
-			continue
-		end
+		if not hrp then task.wait(0.15); continue end
 
 		local plan = planRouteFrom(hrp.Position, false)
 		if #plan == 0 then plan = planRouteFrom(hrp.Position, true) end
-		if #plan == 0 then
-			State.Status = "Buscando moedas"
-			State.TargetText = "Nenhum"
-			State.PlanText = "Fila: 0"
-			task.wait(0.12)
-			continue
-		end
+		if #plan == 0 then State.Status = "Buscando moedas"; State.TargetText = "Nenhum"; State.PlanText = "Fila: 0"; task.wait(0.12); continue end
 
-		State.PlanText = string.format("Fila: %d", #plan)
+		State.PlanText = "Fila: " .. #plan
 		for idx, item in ipairs(plan) do
 			if not State.Running then break end
 			local pNow = isCoinValid(item.coin)
 			if not pNow then continue end
 			local mapName = (item.coin.Parent and item.coin.Parent.Parent and item.coin.Parent.Parent.Name) or "Mapa"
-			collectCoinAlign(item.coin, pNow, mapName, "Align " .. idx .. "/" .. #plan)
-			State.PlanText = string.format("Fila: %d", math.max(#plan - idx, 0))
+			collectCoinHybrid(item.coin, pNow, mapName, idx .. "/" .. #plan, idx > 1)
+			State.PlanText = "Fila: " .. math.max(#plan - idx, 0)
 		end
 	end
 end)
