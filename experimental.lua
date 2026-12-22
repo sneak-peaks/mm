@@ -12,35 +12,31 @@ end
 local _version = "1.6.66"
 local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/download/" .. _version .. "/main.lua"))()
 
-local SCRIPT_VERSION = "0.3Experimental-Hybrid"
+local SCRIPT_VERSION = "0.3Experimental-Hybrid.2"
 local STABLE_RAW_URL = ""
 
 local VERSION_HISTORY = {
 	{
+		ver = "0.3Experimental-Hybrid.2",
+		tag = "TP Curto Real + Re-alvo",
+		notes = "Corrige TP de cadeia travado por dt, troca de alvo ao detectar moeda mais perto e reforça toque na coleta.",
+	},
+	{
 		ver = "0.3Experimental-Hybrid",
 		tag = "Align + TP Orçamento",
-		notes = "Combina AlignPosition no trajeto com TP curto controlado por janela de tempo (dd/dt) e snipe ao lado.",
-	},
-	{
-		ver = "0.3Experimental",
-		tag = "AlignPosition Engine",
-		notes = "Trajeto por AlignPosition sem CFrame no meio do caminho.",
-	},
-	{
-		ver = "0.3stable",
-		tag = "Matemática Pura + Snipe",
-		notes = "Orçamento de distância por tempo e checagem contínua de moedas próximas.",
+		notes = "Versão anterior com filtro de janela excessivo.",
 	},
 }
 
 local State = {
 	Running = false,
-	Speed = 24.0,
-	TPRadius = 7.5,
-	OpportunityRadius = 5.5,
-	MaxTPChain = 4,
-	ClusterRadius = 11.0,
-	WindowSeconds = 0.35,
+	Speed = 24.5,
+	TPRadius = 11.0,
+	OpportunityRadius = 9.0,
+	MaxTPChain = 5,
+	ClusterRadius = 12.0,
+	TPCooldown = 0.14,
+	LastTPTime = 0,
 	Subterranean = false,
 	SubDepth = 3.8,
 	RiseOffset = 0.2,
@@ -72,8 +68,6 @@ local State = {
 	RootAttachment = nil,
 	AlignPos = nil,
 	AlignAnchor = nil,
-	LastSamplePos = nil,
-	LastSampleTime = os.clock(),
 	Connections = {},
 	Alive = true,
 	CacheTime = 0,
@@ -142,8 +136,8 @@ local function ensureAlign(hrp, pos)
 		align.Mode = Enum.PositionAlignmentMode.TwoAttachment
 		align.Attachment0, align.Attachment1 = attRoot, attTarget
 		align.RigidityEnabled = false
-		align.MaxForce = 65000
-		align.Responsiveness = 50
+		align.MaxForce = 95000
+		align.Responsiveness = 75
 		align.MaxVelocity = math.clamp(State.Speed, 15, 24.5)
 		align.Parent = hrp
 
@@ -289,7 +283,7 @@ end
 
 local function refreshCoinsCache(force)
 	local now = os.clock()
-	if not force and (now - State.CacheTime < 0.08) and #State.CachedCoins > 0 then return State.CachedCoins end
+	if not force and (now - State.CacheTime < 0.06) and #State.CachedCoins > 0 then return State.CachedCoins end
 	local out = {}
 	for _, obj in ipairs(workspace:GetDescendants()) do
 		if obj.Name == "CoinContainer" then
@@ -324,14 +318,14 @@ local function hasNearbyRival(pos, radius)
 	return false
 end
 
-local function findOpportunityCoin(myPos, excludeCoin, maxDist)
+local function findCloserCoin(myPos, currentCoin, maxDist)
 	local bestCoin, bestPart, bestD = nil, nil, maxDist
 	for _, coin in ipairs(refreshCoinsCache(false)) do
-		if coin ~= excludeCoin then
+		if coin ~= currentCoin then
 			local part = isCoinValid(coin)
 			if part then
 				local d = (part.Position - myPos).Magnitude
-				if d <= bestD then bestD, bestCoin, bestPart = d, coin, part end
+				if d < bestD then bestD, bestCoin, bestPart = d, coin, part end
 			end
 		end
 	end
@@ -356,7 +350,7 @@ local function planRouteFrom(originPos, forceRefresh)
 		local penalty = 0
 		for _, rhrp in ipairs(rivals) do
 			local rETA = (item.pos - rhrp.Position).Magnitude / 20
-			if rETA < myETA + 0.25 then penalty += (myETA - rETA + 0.4) * 18 end
+			if rETA < myETA + 0.2 then penalty += (myETA - rETA + 0.35) * 16 end
 		end
 		local score = dist + penalty - math.min(neighbors, 6) * 7.5
 		if score < bestScore then bestScore, bestItem = score, item end
@@ -389,32 +383,21 @@ local function fireTouch(a, b)
 	end
 end
 
--- Calcula dd horizontal (ignora Y) e checa se o salto cabe no orçamento de janela
-local function canBudgetTP(hrp, destPos)
-	if not State.LastSamplePos then return false end
+local function canShortTP(hrp, destPos)
 	local now = os.clock()
-	local dt = math.max(now - State.LastSampleTime, 0.02)
+	if (now - State.LastTPTime) < State.TPCooldown then return false end
 	local dx = destPos.X - hrp.Position.X
 	local dz = destPos.Z - hrp.Position.Z
-	local dd = math.sqrt(dx * dx + dz * dz)
-	if dd > State.TPRadius then return false end
-
-	local speed = math.clamp(State.Speed, 15, 24.5)
-	local requiredDt = dd / speed
-	if dt < math.min(requiredDt, State.WindowSeconds) then
-		task.wait(math.clamp(requiredDt - dt, 0.01, 0.25))
-	end
-	return true
+	return math.sqrt(dx * dx + dz * dz) <= State.TPRadius
 end
 
-local function applyTPBudgeted(hrp, destPos)
+local function doShortTP(hrp, destPos)
 	setAlignEnabled(false)
 	hrp.Anchored = false
 	hrp.AssemblyLinearVelocity = Vector3.zero
 	hrp.AssemblyAngularVelocity = Vector3.zero
 	hrp.CFrame = CFrame.new(destPos) * hrp.CFrame.Rotation
-	State.LastSamplePos = destPos
-	State.LastSampleTime = os.clock()
+	State.LastTPTime = os.clock()
 end
 
 local function applyTexturesOff()
@@ -470,7 +453,7 @@ local statusPara = FarmTab:Paragraph({ Title = "Status", Desc = "Parado | Destin
 local infoPara = FarmTab:Paragraph({ Title = "Telemetria", Desc = "Fila: 0 | Noclip: OFF | Rivals: 0" })
 
 FarmTab:Toggle({
-	Title = "Iniciar Farm (Align + TP Orçamento)",
+	Title = "Iniciar Farm (Align + TP Curto)",
 	Value = false,
 	Callback = function(v)
 		State.Running = v
@@ -480,10 +463,10 @@ FarmTab:Toggle({
 	end,
 })
 
-FarmTab:Slider({ Title = "Velocidade Máxima (st/s)", Step = 0.5, Value = { Min = 15, Max = 24.5, Default = State.Speed }, Callback = function(v) State.Speed = math.clamp(tonumber(v) or 24, 15, 24.5) end })
-FarmTab:Slider({ Title = "Raio TP Orçamento (studs)", Step = 0.5, Value = { Min = 4, Max = 11, Default = State.TPRadius }, Callback = function(v) State.TPRadius = tonumber(v) or 7.5 end })
-FarmTab:Slider({ Title = "Raio Snipe ao Lado (studs)", Step = 0.5, Value = { Min = 3, Max = 10, Default = State.OpportunityRadius }, Callback = function(v) State.OpportunityRadius = tonumber(v) or 5.5 end })
-FarmTab:Slider({ Title = "Janela de Amostra (s)", Step = 0.05, Value = { Min = 0.15, Max = 0.8, Default = State.WindowSeconds }, Callback = function(v) State.WindowSeconds = tonumber(v) or 0.35 end })
+FarmTab:Slider({ Title = "Velocidade Align (st/s)", Step = 0.5, Value = { Min = 15, Max = 24.5, Default = State.Speed }, Callback = function(v) State.Speed = math.clamp(tonumber(v) or 24.5, 15, 24.5) end })
+FarmTab:Slider({ Title = "Raio TP Curto (studs)", Step = 0.5, Value = { Min = 5, Max = 16, Default = State.TPRadius }, Callback = function(v) State.TPRadius = tonumber(v) or 11.0 end })
+FarmTab:Slider({ Title = "Raio Re-alvo (studs)", Step = 0.5, Value = { Min = 4, Max = 14, Default = State.OpportunityRadius }, Callback = function(v) State.OpportunityRadius = tonumber(v) or 9.0 end })
+FarmTab:Slider({ Title = "Cooldown TP (s)", Step = 0.02, Value = { Min = 0.06, Max = 0.4, Default = State.TPCooldown }, Callback = function(v) State.TPCooldown = tonumber(v) or 0.14 end })
 FarmTab:Toggle({ Title = "Subsolo Inteligente", Value = State.Subterranean, Callback = function(v) State.Subterranean = v; applyHitboxAndNoclip() end })
 
 HitboxTab:Slider({ Title = "Hitbox X", Step = 1, Value = { Min = 1, Max = 60, Default = State.SizeX }, Callback = function(v) State.SizeX = v; applyHitboxAndNoclip() end })
@@ -498,7 +481,7 @@ HitboxTab:Button({ Title = "Restaurar Hitbox", Callback = function() restoreHitb
 VisualTab:Button({ Title = "Sem Texturas (Claro)", Callback = function() applyTexturesOff() end })
 VisualTab:Button({ Title = "Resetar Iluminação", Callback = function() resetLighting() end })
 
-VersionTab:Paragraph({ Title = "Ramo Experimental: " .. SCRIPT_VERSION, Desc = "AlignPosition + TP controlado por janela horizontal." })
+VersionTab:Paragraph({ Title = "Ramo Experimental: " .. SCRIPT_VERSION, Desc = "AlignPosition no trajeto + TP curto real em cadeia." })
 for _, item in ipairs(VERSION_HISTORY) do
 	VersionTab:Paragraph({ Title = item.ver .. " • " .. item.tag, Desc = item.notes })
 end
@@ -512,18 +495,13 @@ VersionTab:Button({
 
 addConn(LocalPlayer.CharacterAdded:Connect(function(char)
 	State.OrigParts, State.OrigSizes, State.OrigHipHeight = {}, {}, nil
-	State.LastSamplePos = nil
 	destroyHelpers()
 	task.wait(0.35)
 	captureOriginals(char)
 	applyHitboxAndNoclip()
 end))
 
-if LocalPlayer.Character then
-	captureOriginals(LocalPlayer.Character)
-	local h = getHRP()
-	if h then State.LastSamplePos = h.Position end
-end
+if LocalPlayer.Character then captureOriginals(LocalPlayer.Character) end
 
 addConn(RunService.Heartbeat:Connect(function()
 	if not State.Alive then return end
@@ -541,7 +519,7 @@ end))
 local function touchCoinBrief(coin, part)
 	local char, hrp = getChar(), getHRP()
 	if not char or not hrp or not coin or not part then return false end
-	local deadline = os.clock() + 0.24
+	local deadline = os.clock() + 0.22
 	local collected = false
 	while State.Running and coin.Parent and os.clock() < deadline do
 		char, hrp = getChar(), getHRP()
@@ -549,11 +527,18 @@ local function touchCoinBrief(coin, part)
 		local pNow = isCoinValid(coin)
 		if not pNow then collected = true; break end
 		part = pNow
+		local goal = Vector3.new(part.Position.X, part.Position.Y + State.OffsetY + State.RiseOffset, part.Position.Z)
+		ensureAlign(hrp, goal)
 		fireTouch(part, hrp)
 		if State.ExtraPart then fireTouch(part, State.ExtraPart) end
-		task.wait(0.035)
+		if State.UseBody then
+			for _, child in ipairs(char:GetChildren()) do
+				if child:IsA("BasePart") then fireTouch(part, child) end
+			end
+		end
+		task.wait(0.03)
 	end
-	if coin.Parent and not collected and isCoinValid(coin) then State.Cooldowns[coin] = os.clock() + 0.45 end
+	if coin.Parent and not collected and isCoinValid(coin) then State.Cooldowns[coin] = os.clock() + 0.35 end
 	return collected
 end
 
@@ -561,21 +546,20 @@ local function collectCoinHybrid(coin, part, mapName, modeLabel, allowTP)
 	if not coin or not part then return false end
 	local hrp = getHRP()
 	if not hrp then return false end
-	if not State.LastSamplePos then State.LastSamplePos = hrp.Position; State.LastSampleTime = os.clock() end
 
 	local speed = math.clamp(State.Speed, 15, 24.5)
 	local useSub = State.Subterranean and hasNearbyRival(part.Position, 20)
 	local collectPos = Vector3.new(part.Position.X, part.Position.Y + State.OffsetY + State.RiseOffset, part.Position.Z)
-	local destPos = Vector3.new(part.Position.X, useSub and (collectPos.Y - State.SubDepth) or collectPos.Y, part.Position.Z)
+	local destPos = Vector3.new(part.Position.X, part.Position.Y + State.OffsetY + (useSub and -State.SubDepth or State.RiseOffset), part.Position.Z)
 
-	if allowTP and canBudgetTP(hrp, collectPos) then
+	if allowTP and canShortTP(hrp, collectPos) then
 		State.Status = "TP " .. modeLabel
 		State.TargetText = string.format("%s.%s (TP)", mapName, coin.Name)
-		applyTPBudgeted(hrp, collectPos)
+		doShortTP(hrp, collectPos)
 	else
 		ensureAlign(hrp, destPos)
 		local dist = (destPos - hrp.Position).Magnitude
-		local deadline = os.clock() + math.clamp(dist / speed + 1.8, 0.5, 8.0)
+		local deadline = os.clock() + math.clamp(dist / speed + 1.5, 0.4, 6.0)
 		while State.Running and coin.Parent and os.clock() < deadline do
 			hrp = getHRP()
 			if not hrp then break end
@@ -583,14 +567,11 @@ local function collectCoinHybrid(coin, part, mapName, modeLabel, allowTP)
 			if not pNow then break end
 			part = pNow
 
-			local oppCoin, oppPart = findOpportunityCoin(hrp.Position, coin, State.OpportunityRadius)
-			if oppCoin and oppPart then
-				local oppPos = Vector3.new(oppPart.Position.X, oppPart.Position.Y + State.OffsetY + State.RiseOffset, oppPart.Position.Z)
-				if canBudgetTP(hrp, oppPos) then
-					State.Status = "Snipe TP"
-					applyTPBudgeted(hrp, oppPos)
-					touchCoinBrief(oppCoin, oppPart)
-				end
+			local curDist = (part.Position - hrp.Position).Magnitude
+			local closerCoin, closerPart, closerDist = findCloserCoin(hrp.Position, coin, math.min(curDist * 0.75, State.OpportunityRadius))
+			if closerCoin and closerPart and closerDist < curDist - 1.5 then
+				coin, part = closerCoin, closerPart
+				State.Status = "Re-alvo"
 			end
 
 			useSub = State.Subterranean and hasNearbyRival(part.Position, 20)
@@ -600,12 +581,9 @@ local function collectCoinHybrid(coin, part, mapName, modeLabel, allowTP)
 			local d = (destPos - hrp.Position).Magnitude
 			State.Status = modeLabel
 			State.TargetText = string.format("%s.%s (%.1f)", mapName, coin.Name, d)
-			if d <= 3.2 then break end
-			task.wait(0.03)
+			if d <= 3.6 then break end
+			task.wait(0.025)
 		end
-		setAlignEnabled(false)
-		State.LastSamplePos = hrp.Position
-		State.LastSampleTime = os.clock()
 	end
 
 	if not State.Running or not coin.Parent then return false end
