@@ -12,8 +12,13 @@ end
 local _version = "1.6.66"
 local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/download/" .. _version .. "/main.lua"))()
 
-local SCRIPT_VERSION = "0.1"
+local SCRIPT_VERSION = "0.2"
 local VERSION_HISTORY = {
+	{
+		ver = "0.2",
+		tag = "Intercept TP Rival",
+		notes = "Detecta rival em velocidade parecida, mesma direção e aproximando da moeda para disparar TP direto de interceptação.",
+	},
 	{
 		ver = "0.1",
 		tag = "TP Real + 25 st/s",
@@ -32,6 +37,9 @@ local State = {
 	TPRadius = 12.0,
 	MaxTPChain = 4,
 	ClusterRadius = 11.0,
+	InterceptTP = true,
+	InterceptSpeedTol = 4.5,
+	InterceptRange = 45.0,
 	Subterranean = false,
 	SubDepth = 3.8,
 	RiseOffset = 0.2,
@@ -52,6 +60,7 @@ local State = {
 	PlanText = "Fila: 0",
 	RivalCount = 0,
 	Cooldowns = {},
+	RivalTracker = {},
 	OrigParts = {},
 	OrigSizes = {},
 	OrigHipHeight = nil,
@@ -293,6 +302,44 @@ local function hasNearbyRival(pos, radius)
 	return false
 end
 
+-- Detecta se algum rival tem velocidade parecida, aponta pra moeda e esta se aproximando
+local function shouldInterceptTP(myHRP, coinPos)
+	if not State.InterceptTP or not myHRP then return false end
+	local now = os.clock()
+	local mySpeed = math.clamp(State.Speed, 15, 25)
+
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer and plr.Character then
+			local rhrp = plr.Character:FindFirstChild("HumanoidRootPart")
+			if rhrp and rhrp:IsA("BasePart") then
+				local rPos = rhrp.Position
+				local curDist = (coinPos - rPos).Magnitude
+				local rec = State.RivalTracker[plr]
+
+				if rec then
+					local dt = math.max(now - rec.t, 0.02)
+					local velVec = (rPos - rec.pos) / dt
+					local speed = velVec.Magnitude
+					local toCoin = coinPos - rPos
+					local dir = toCoin.Magnitude > 0.01 and toCoin.Unit or Vector3.zero
+					local dot = speed > 1 and velVec.Unit:Dot(dir) or -1
+					local approaching = curDist < (rec.dist - 0.35)
+					local sameSpeed = math.abs(speed - mySpeed) <= State.InterceptSpeedTol
+
+					if curDist <= State.InterceptRange and sameSpeed and dot >= 0.65 and approaching then
+						State.RivalTracker[plr] = { pos = rPos, dist = curDist, t = now }
+						return true
+					end
+				end
+
+				State.RivalTracker[plr] = { pos = rPos, dist = curDist, t = now }
+			end
+		end
+	end
+
+	return false
+end
+
 local function planRouteFrom(originPos, forceRefresh)
 	local candidates = {}
 	local rivals = getRivals()
@@ -440,7 +487,7 @@ local infoPara = FarmTab:Paragraph({ Title = "Telemetria", Desc = "Fila: 0 | Noc
 
 FarmTab:Toggle({
 	Title = "Iniciar Farm (Voo + TP Real)",
-	Desc = "Planeja em voo e teleporta direto nas moedas encadeadas",
+	Desc = "Planeja em voo, intercepta rivais e teleporta direto nas moedas encadeadas",
 	Value = false,
 	Callback = function(v)
 		State.Running = v
@@ -451,6 +498,13 @@ FarmTab:Toggle({
 		end
 		applyHitboxAndNoclip()
 	end,
+})
+
+FarmTab:Toggle({
+	Title = "TP Direto em Interceptação",
+	Desc = "Se rival tiver velocidade parecida e aproximar da moeda, dá TP direto",
+	Value = State.InterceptTP,
+	Callback = function(v) State.InterceptTP = v end,
 })
 
 FarmTab:Slider({
@@ -543,6 +597,7 @@ end
 
 addConn(LocalPlayer.CharacterAdded:Connect(function(char)
 	State.OrigParts, State.OrigSizes, State.OrigHipHeight = {}, {}, nil
+	State.RivalTracker = {}
 	destroyHelpers()
 	task.wait(0.35)
 	captureOriginals(char)
@@ -601,6 +656,13 @@ local function collectCoinAt(coin, part, mapName, modeLabel, directTP)
 			local pNow = isCoinValid(coin)
 			if not pNow then break end
 			part = pNow
+
+			if shouldInterceptTP(hrp, part.Position) then
+				State.Status = "Intercept TP"
+				State.TargetText = string.format("%s.%s (TP)", mapName, coin.Name)
+				setHRPPos(hrp, Vector3.new(part.Position.X, part.Position.Y + State.OffsetY + State.RiseOffset, part.Position.Z))
+				break
+			end
 
 			useSub = State.Subterranean and hasNearbyRival(part.Position, 20)
 			baseY = (State.LockY and State.LockedY) or part.Position.Y
