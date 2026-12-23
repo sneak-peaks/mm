@@ -13,54 +13,57 @@ if type(_G.__MM2_XMAS_CLEANUP) == "function" then
 end
 
 local _version = "1.6.66"
-local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/download/" .. _version .. "/main.lua"))()
+local okUI, WindUI = pcall(function()
+	local src = game:HttpGet("https://github.com/Footagesus/WindUI/releases/download/" .. _version .. "/main.lua")
+	local fn = loadstring(src)
+	return fn and fn() or nil
+end)
+if not okUI or not WindUI then
+	warn("[RAUⱢS] Falha ao carregar WindUI.")
+	return
+end
 
 local SCRIPT_NAME = "RAUⱢS"
 local SCRIPT_VERSION = "1stable"
-local EXP_RAW_URL = "" -- Cole aqui o raw da 0.4experimental
+local EXP_RAW_URL = ""
 
 local VERSION_HISTORY = {
-	{ ver = "1stable", tag = "Cérebro Local + Orçamento X/Z", notes = "Sem aba de hitbox, cache por evento, mapa de calor, quarentena espacial, rollback guard e fases." },
-	{ ver = "0.4experimental", tag = "Constraints (Sem CFrame)", notes = "Ramo paralelo experimental via raw." },
-	{ ver = "0.3stable", tag = "Matemática Pura + Snipe", notes = "Base anterior de orçamento e snipe." },
+	{ ver = "1stable", tag = "LinearVelocity + AlignPosition 25 st/s", notes = "Removido MaxVelocity inválido, sem conflito de AssemblyLinearVelocity, quarentena por score e cleanup de OrigParts." },
+	{ ver = "0.4experimental", tag = "Constraints Base", notes = "Ramo paralelo de referência para constraints." },
+	{ ver = "0.3stable", tag = "Legado CFrame", notes = "Versão anterior com avanço direto por CFrame." },
 }
 
 local State = {
 	Running = false,
-	Profile = "Balanceado",
-	Speed = 24.0,
-	TPRadius = 8.0,
-	OpportunityRadius = 5.5,
-	MaxTPChain = 4,
-	ClusterRadius = 11.0,
+	Profile = "Agressivo",
+	Speed = 25.0,
+	TPRadius = 12.0,
+	MaxTPChain = 6,
+	ClusterRadius = 12.0,
 	InterceptEnabled = true,
-	InterceptSpeedTol = 4.5,
-	InterceptRange = 45.0,
 	Subterranean = false,
 	SubDepth = 3.8,
-	FloorDeltaY = 7.5,
-	FPSFloor = 32,
+	FloorDeltaY = 12.0,
+	FPSFloor = 24,
 	FPSCurrent = 60,
-	FrameBudgetSec = 0.0025,
-	BucketMax = 14.0,
-	BucketCredit = 6.0,
+	FrameBudgetSec = 0.003,
 	StreakFail = 0,
 	RollbackUntil = 0,
 	Phase = "Abertura",
 	Bottleneck = "OK",
 	MapSignature = "NONE",
-	LastMapReset = 0,
 	LastTargetId = nil,
 	PingPongCount = 0,
-	LastMovePos = nil,
-	LastMoveTime = os.clock(),
-	LastAnchorPos = nil,
-	LastAnchorTime = os.clock(),
+	ExpectedPos = nil,
+	ExpectedCoin = nil,
+	ExpectedAt = 0,
+	ReachedExpected = false,
 	TexturesCleared = false,
 	OrigLighting = nil,
 	OrigParts = {},
 	OrigHipHeight = nil,
 	CoinContainer = nil,
+	ContainerConns = {},
 	CoinSet = {},
 	PendingEvents = {},
 	Cooldowns = {},
@@ -68,22 +71,29 @@ local State = {
 	HeatMap = {},
 	MapMemory = {},
 	RivalTracker = {},
-	SpeedHistory = {},
 	Connections = {},
 	Alive = true,
-	CacheDirty = true,
+	NoclipApplied = false,
 	LastCleanup = 0,
 	LastScan = 0,
-	LastStatsPrint = 0,
+	LastTelemetry = 0,
 	Status = "Parado",
 	TargetText = "Nenhum",
 	PlanText = "Fila: 0",
 	RivalCount = 0,
+	Rig = { anchorPart = nil, att0 = nil, att1 = nil, align = nil, linVel = nil },
 }
 
 local function addConn(c)
 	if c then table.insert(State.Connections, c) end
 	return c
+end
+
+local function clearContainerConns()
+	for _, c in ipairs(State.ContainerConns) do
+		pcall(function() c:Disconnect() end)
+	end
+	table.clear(State.ContainerConns)
 end
 
 local function safeCall(tag, fn, ...)
@@ -99,41 +109,130 @@ local function getChar() return LocalPlayer.Character end
 local function getHRP(c) c = c or getChar(); return c and c:FindFirstChild("HumanoidRootPart") end
 local function getHum(c) c = c or getChar(); return c and c:FindFirstChildOfClass("Humanoid") end
 local function horizDist(a, b) local dx, dz = a.X - b.X, a.Z - b.Z; return math.sqrt(dx * dx + dz * dz) end
+
 local function cellKey(pos, size)
 	local s = size or 16
 	return string.format("%d:%d:%d", math.floor(pos.X / s), math.floor(pos.Y / 8), math.floor(pos.Z / s))
 end
 
+local function effectiveSpeedCap()
+	local base = math.clamp(State.Speed, 15, 25.0)
+	if os.clock() < State.RollbackUntil then base = math.min(base, 22.5) end
+	if State.StreakFail >= 4 then base = math.min(base, 23.5) end
+	return base
+end
+
+local function destroyRig()
+	local r = State.Rig
+	if r.linVel then pcall(function() r.linVel:Destroy() end); r.linVel = nil end
+	if r.align then pcall(function() r.align:Destroy() end); r.align = nil end
+	if r.att0 then pcall(function() r.att0:Destroy() end); r.att0 = nil end
+	if r.att1 then pcall(function() r.att1:Destroy() end); r.att1 = nil end
+	if r.anchorPart then pcall(function() r.anchorPart:Destroy() end); r.anchorPart = nil end
+end
+
+local function setRigEnabled(enabled)
+	local r = State.Rig
+	if r.align then pcall(function() r.align.Enabled = enabled end) end
+	if r.linVel then pcall(function() r.linVel.Enabled = enabled end) end
+end
+
+local function ensureRig(hrp)
+	if not hrp or not hrp.Parent then return nil end
+	local r = State.Rig
+	if r.align and r.align.Parent and r.linVel and r.linVel.Parent and r.att0 and r.att0.Parent == hrp and r.anchorPart and r.anchorPart.Parent then
+		return r
+	end
+	destroyRig()
+
+	local anchorPart = Instance.new("Part")
+	anchorPart.Name = "__RAULS_ANCHOR"
+	anchorPart.Anchored = true
+	anchorPart.CanCollide = false
+	anchorPart.CanTouch = false
+	anchorPart.CanQuery = false
+	anchorPart.Transparency = 1
+	anchorPart.Size = Vector3.new(1, 1, 1)
+	anchorPart.CFrame = hrp.CFrame
+	anchorPart.Parent = workspace
+
+	local att0 = Instance.new("Attachment")
+	att0.Name = "__RAULS_ATT0"
+	att0.Parent = hrp
+
+	local att1 = Instance.new("Attachment")
+	att1.Name = "__RAULS_ATT1"
+	att1.Parent = anchorPart
+
+	local align = Instance.new("AlignPosition")
+	align.Name = "__RAULS_ALIGN"
+	align.Mode = Enum.PositionAlignmentMode.TwoAttachment
+	align.Attachment0 = att0
+	align.Attachment1 = att1
+	align.RigidityEnabled = false
+	align.Responsiveness = 70
+	align.MaxForce = 1e6
+	align.Enabled = false
+	align.Parent = hrp
+
+	local linVel = Instance.new("LinearVelocity")
+	linVel.Name = "__RAULS_LINVEL"
+	linVel.Attachment0 = att0
+	linVel.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
+	linVel.VectorVelocity = Vector3.zero
+	linVel.MaxForce = 1e6
+	linVel.Enabled = false
+	linVel.Parent = hrp
+
+	r.anchorPart, r.att0, r.att1, r.align, r.linVel = anchorPart, att0, att1, align, linVel
+	return r
+end
+
 local function captureChar(char)
 	if not char then return end
+	table.clear(State.OrigParts)
 	local hum = getHum(char)
 	if hum and not State.OrigHipHeight then State.OrigHipHeight = hum.HipHeight end
 	for _, d in ipairs(char:GetDescendants()) do
-		if d:IsA("BasePart") and State.OrigParts[d] == nil then
+		if d:IsA("BasePart") then
 			State.OrigParts[d] = d.CanCollide
+			d.Destroying:Connect(function()
+				State.OrigParts[d] = nil
+			end)
 		end
 	end
 end
 
-local function applyNoclip(active)
+local function setCharacterNoclip(active)
 	local char = getChar()
 	if not char then return end
-	captureChar(char)
+	if next(State.OrigParts) == nil then captureChar(char) end
+
 	for part, orig in pairs(State.OrigParts) do
 		if part and part.Parent and part:IsA("BasePart") then
 			part.CanCollide = active and false or orig
 			part.CanTouch = true
+		else
+			State.OrigParts[part] = nil
 		end
 	end
+
 	local hum = getHum(char)
-	if hum and not active and State.OrigHipHeight then
-		hum.HipHeight = State.OrigHipHeight
+	if hum then
+		if active then
+			if hum:GetState() ~= Enum.HumanoidStateType.Physics then
+				pcall(function() hum:ChangeState(Enum.HumanoidStateType.Physics) end)
+			end
+		elseif State.NoclipApplied then
+			if State.OrigHipHeight then hum.HipHeight = State.OrigHipHeight end
+			pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+		end
 	end
+	State.NoclipApplied = active
 end
 
 local function resetRoundMemory(sig)
 	State.MapSignature = sig
-	State.LastMapReset = os.clock()
 	table.clear(State.HeatMap)
 	table.clear(State.SpatialQuarantine)
 	table.clear(State.Cooldowns)
@@ -142,15 +241,15 @@ local function resetRoundMemory(sig)
 	State.RollbackUntil = 0
 	State.LastTargetId = nil
 	State.PingPongCount = 0
+	State.ExpectedPos = nil
+	State.ExpectedCoin = nil
+	State.ReachedExpected = false
 end
 
 local function recordMapMemory(sig, pos)
 	if not sig or sig == "NONE" then return end
 	local bucket = State.MapMemory[sig]
-	if not bucket then
-		bucket = {}
-		State.MapMemory[sig] = bucket
-	end
+	if not bucket then bucket = {}; State.MapMemory[sig] = bucket end
 	local k = cellKey(pos, 14)
 	local entry = bucket[k] or { pos = pos, weight = 0, last = 0 }
 	entry.pos = pos
@@ -166,58 +265,65 @@ end
 
 local function bindCoinContainer(container)
 	if State.CoinContainer == container then return end
+	clearContainerConns()
 	State.CoinContainer = container
 	table.clear(State.CoinSet)
 	if not container then return end
 
 	local mapName = (container.Parent and container.Parent.Name) or "MAP"
 	local sig = mapName .. ":" .. container:GetFullName()
-	if sig ~= State.MapSignature then
-		resetRoundMemory(sig)
-	end
+	if sig ~= State.MapSignature then resetRoundMemory(sig) end
 
 	for _, child in ipairs(container:GetChildren()) do
-		if child.Name == "Coin_Server" then
-			State.CoinSet[child] = true
-		end
+		if child.Name == "Coin_Server" then State.CoinSet[child] = true end
 	end
 
-	addConn(container.ChildAdded:Connect(function(child)
+	table.insert(State.ContainerConns, container.ChildAdded:Connect(function(child)
 		if child.Name == "Coin_Server" then enqueueCoinEvent("add", child) end
 	end))
-	addConn(container.ChildRemoved:Connect(function(child)
+	table.insert(State.ContainerConns, container.ChildRemoved:Connect(function(child)
 		if child.Name == "Coin_Server" then enqueueCoinEvent("rem", child) end
 	end))
 end
 
 local function locateCoinContainer(force)
-	if not force and State.CoinContainer and State.CoinContainer.Parent then
-		return State.CoinContainer
-	end
-	if os.clock() - State.LastScan < 0.35 and not force then
-		return State.CoinContainer
-	end
-	State.LastScan = os.clock()
+	if not force and State.CoinContainer and State.CoinContainer.Parent then return State.CoinContainer end
+	local now = os.clock()
+	if now - State.LastScan < 0.35 and not force then return State.CoinContainer end
+	State.LastScan = now
+
 	for _, obj in ipairs(workspace:GetDescendants()) do
 		if obj.Name == "CoinContainer" then
 			bindCoinContainer(obj)
 			return obj
 		end
 	end
+	bindCoinContainer(nil)
 	return nil
+end
+
+local function getCoinPart(coin)
+	if not coin or not coin.Parent or coin.Name ~= "Coin_Server" then return nil end
+	local visual = coin:FindFirstChild("CoinVisual")
+	local part = visual and (visual:IsA("BasePart") and visual or visual:FindFirstChildWhichIsA("BasePart", true))
+		or (coin:IsA("BasePart") and coin or coin:FindFirstChildWhichIsA("BasePart", true))
+	if not part then return nil end
+	local tr = (visual and visual:IsA("BasePart") and visual.Transparency) or part.Transparency
+	if tr >= 0.95 or part.Size.Magnitude <= 0 then return nil end
+	return part
 end
 
 local function flushPendingEvents()
 	local n = #State.PendingEvents
 	if n == 0 then return end
-	local limit = math.min(n, 64)
+	local limit = math.min(n, 96)
 	for i = 1, limit do
 		local ev = State.PendingEvents[i]
 		local coin = ev.coin
 		if ev.kind == "add" and coin and coin.Parent then
 			State.CoinSet[coin] = true
-			local part = coin:FindFirstChild("CoinVisual") or coin:FindFirstChildWhichIsA("BasePart", true)
-			if part and part:IsA("BasePart") then
+			local part = getCoinPart(coin)
+			if part then
 				local k = cellKey(part.Position, 12)
 				local h = State.HeatMap[k] or { pos = part.Position, weight = 0, t = os.clock() }
 				h.pos = part.Position
@@ -233,50 +339,50 @@ local function flushPendingEvents()
 	if limit == n then
 		table.clear(State.PendingEvents)
 	else
-		local rest = {}
-		for i = limit + 1, n do table.insert(rest, State.PendingEvents[i]) end
+		local rest = table.create(n - limit)
+		for i = limit + 1, n do rest[i - limit] = State.PendingEvents[i] end
 		State.PendingEvents = rest
 	end
 end
 
-local function getCoinPart(coin)
-	if not coin or not coin.Parent or coin.Name ~= "Coin_Server" then return nil end
-	local visual = coin:FindFirstChild("CoinVisual")
-	local part = visual and (visual:IsA("BasePart") and visual or visual:FindFirstChildWhichIsA("BasePart", true))
-		or (coin:IsA("BasePart") and coin or coin:FindFirstChildWhichIsA("BasePart", true))
-	if not part then return nil end
-	local tr = (visual and visual:IsA("BasePart") and visual.Transparency) or part.Transparency
-	if tr >= 0.95 or part.Size.Magnitude <= 0 then return nil end
-	return part
-end
-
-local function isQuarantined(pos)
+local function getQuarantinePenalty(pos)
 	local now = os.clock()
+	local penalty = 0
+	local hardBlocked = false
 	for k, q in pairs(State.SpatialQuarantine) do
 		if now >= q.untilTime then
 			State.SpatialQuarantine[k] = nil
-		elseif (q.pos - pos).Magnitude <= 4.2 then
-			return true
+		else
+			local d = (q.pos - pos).Magnitude
+			if d <= 2.5 and q.strikes >= 4 then
+				hardBlocked = true
+			elseif d <= 5.0 then
+				penalty += (q.strikes * 14)
+			end
 		end
 	end
-	return false
+	return penalty, hardBlocked
 end
 
 local function quarantineZone(pos, reason)
 	local k = cellKey(pos, 4)
 	local prev = State.SpatialQuarantine[k]
 	local strikes = (prev and prev.strikes or 0) + 1
-	local dur = math.min(1.2 * (1.8 ^ math.min(strikes - 1, 4)), 14.0)
+	local dur = math.min(0.8 * (1.6 ^ math.min(strikes - 1, 4)), 8.0)
 	State.SpatialQuarantine[k] = { pos = pos, strikes = strikes, untilTime = os.clock() + dur, reason = reason }
 end
 
 local function isCoinValid(coin)
-	if not coin or not coin.Parent or coin.Name ~= "Coin_Server" then return nil end
+	if not coin or not coin.Parent or coin.Name ~= "Coin_Server" then
+		State.CoinSet[coin] = nil
+		return nil
+	end
 	local cd = State.Cooldowns[coin]
 	if cd and os.clock() < cd then return nil end
 	local part = getCoinPart(coin)
 	if not part then return nil end
-	if isQuarantined(part.Position) then return nil end
+	local _, hardBlocked = getQuarantinePenalty(part.Position)
+	if hardBlocked then return nil end
 	return part
 end
 
@@ -284,9 +390,11 @@ local function pruneTables()
 	local now = os.clock()
 	if now - State.LastCleanup < 3.5 then return end
 	State.LastCleanup = now
-
 	for coin, exp in pairs(State.Cooldowns) do
 		if not coin.Parent or now >= exp then State.Cooldowns[coin] = nil end
+	end
+	for coin in pairs(State.CoinSet) do
+		if not coin or not coin.Parent then State.CoinSet[coin] = nil end
 	end
 	for k, h in pairs(State.HeatMap) do
 		local age = now - h.t
@@ -296,7 +404,6 @@ local function pruneTables()
 	for k, q in pairs(State.SpatialQuarantine) do
 		if now >= q.untilTime then State.SpatialQuarantine[k] = nil end
 	end
-	while #State.SpeedHistory > 24 do table.remove(State.SpeedHistory, 1) end
 end
 
 local function updateRivals()
@@ -312,9 +419,7 @@ local function updateRivals()
 				if prev then
 					local dt = math.max(now - prev.t, 0.02)
 					local delta = pos - prev.pos
-					if delta.Magnitude < 65 then
-						vel = Vector3.new(delta.X / dt, 0, delta.Z / dt)
-					end
+					if delta.Magnitude < 65 then vel = Vector3.new(delta.X / dt, 0, delta.Z / dt) end
 				end
 				State.RivalTracker[plr] = { pos = pos, vel = vel, t = now }
 				table.insert(list, { plr = plr, hrp = rhrp, pos = pos, vel = vel })
@@ -325,45 +430,20 @@ local function updateRivals()
 	return list
 end
 
-local function updatePhase(activeCount)
-	if activeCount >= 22 then
-		State.Phase = "Abertura"
-	elseif activeCount >= 8 then
-		State.Phase = "Meio"
-	else
-		State.Phase = "Fechamento"
-	end
-end
-
-local function effectiveSpeedCap()
-	local base = math.clamp(State.Speed, 15, 24.5)
-	if os.clock() < State.RollbackUntil then base = math.min(base, 19.5) end
-	if State.StreakFail >= 3 then base = math.min(base, 21.0) end
-	if State.FPSCurrent < State.FPSFloor then base = math.min(base, 22.0) end
-	return base
-end
-
-local function refillBucket(dt)
-	local cap = effectiveSpeedCap()
-	local gain = cap * math.clamp(dt, 0, 0.2) * (State.StreakFail >= 2 and 0.78 or 0.96)
-	State.BucketCredit = math.min(State.BucketMax, State.BucketCredit + gain)
-end
-
 local function getRivalPressure(pos, myETA, rivals)
-	local penalty = 0
-	local corridorSteal = false
+	if not State.InterceptEnabled then return 0, false end
+	local penalty, corridorSteal = 0, false
 	for _, r in ipairs(rivals) do
-		local dy = math.abs(r.pos.Y - pos.Y)
-		if dy <= State.FloorDeltaY then
+		if math.abs(r.pos.Y - pos.Y) <= State.FloorDeltaY then
 			local dist = horizDist(r.pos, pos)
 			local speed = r.vel.Magnitude
-			local rETA = dist / math.max(speed, 14)
+			local rETA = dist / math.max(speed, 16)
 			local toCoin = pos - r.pos
 			local dir = toCoin.Magnitude > 0.1 and Vector3.new(toCoin.X, 0, toCoin.Z).Unit or Vector3.zero
 			local dot = speed > 2 and r.vel.Unit:Dot(dir) or -1
-			if rETA < myETA + 0.25 and dot > 0.45 then
-				penalty += (myETA - rETA + 0.35) * 20
-				if speed > 20 and dot > 0.75 then corridorSteal = true end
+			if rETA < myETA + 0.15 and dot > 0.55 then
+				penalty += (myETA - rETA + 0.2) * 14
+				if speed > 22 and dot > 0.8 then corridorSteal = true end
 			end
 		end
 	end
@@ -373,8 +453,7 @@ end
 local function planRoute(originPos, rivals)
 	local tStart = os.clock()
 	local speed = effectiveSpeedCap()
-	local candidates = {}
-	local grid = {}
+	local candidates, grid = {}, {}
 
 	for coin in pairs(State.CoinSet) do
 		if os.clock() - tStart > State.FrameBudgetSec then break end
@@ -388,27 +467,22 @@ local function planRoute(originPos, rivals)
 		end
 	end
 
-	updatePhase(#candidates)
+	State.Phase = (#candidates >= 22 and "Abertura") or (#candidates >= 8 and "Meio") or "Fechamento"
 	if #candidates == 0 then return {} end
 
 	local bestItem, bestScore = nil, math.huge
-	local clusterWeight = (State.Phase == "Fechamento") and 3.5 or 7.5
-	local chainLimit = (State.FPSCurrent < State.FPSFloor) and math.min(State.MaxTPChain, 2) or State.MaxTPChain
+	local clusterWeight = (State.Phase == "Fechamento") and 4.0 or 8.0
 
 	for _, item in ipairs(candidates) do
-		if os.clock() - tStart > State.FrameBudgetSec * 1.4 then break end
+		if os.clock() - tStart > State.FrameBudgetSec * 1.5 then break end
 		local dist = (item.pos - originPos).Magnitude
 		local eta = dist / speed
 		local neighbors = #(grid[cellKey(item.pos, State.ClusterRadius)] or {}) - 1
 		local penalty, corridorSteal = getRivalPressure(item.pos, eta, rivals)
-		local score = dist + penalty - math.min(neighbors, 6) * clusterWeight + (corridorSteal and 18 or 0)
-
-		if State.LastTargetId == item.coin and State.PingPongCount >= 2 then
-			score += 24
-		end
-		if score < bestScore then
-			bestScore, bestItem = score, item
-		end
+		local qPen = getQuarantinePenalty(item.pos)
+		local score = dist + penalty + qPen - math.min(neighbors, 6) * clusterWeight + (corridorSteal and 12 or 0)
+		if State.LastTargetId == item.coin and State.PingPongCount >= 2 then score += 20 end
+		if score < bestScore then bestScore, bestItem = score, item end
 	end
 
 	if not bestItem then return {} end
@@ -416,7 +490,7 @@ local function planRoute(originPos, rivals)
 	local plan = { bestItem }
 	local used = { [bestItem.coin] = true }
 	local anchor = bestItem.pos
-	while #plan < chainLimit do
+	while #plan < State.MaxTPChain do
 		local nextBest, bestD = nil, State.TPRadius
 		for _, item in ipairs(candidates) do
 			if not used[item.coin] then
@@ -443,60 +517,41 @@ local function fireTouch(a, b)
 	end
 end
 
-local function detectRollback(hrp, expectedPos)
-	local actual = hrp.Position
-	local back = (expectedPos - actual).Magnitude
-	if back > 11.5 and State.LastMoveTime and (os.clock() - State.LastMoveTime) < 0.35 then
-		State.RollbackUntil = os.clock() + 2.2
-		State.StreakFail = math.min(State.StreakFail + 1, 6)
-		State.BucketCredit = math.max(0, State.BucketCredit - 5.0)
-		State.Bottleneck = "ROLLBACK"
-		return true
-	end
-	return false
-end
+local function stepConstraintMove(hrp, destPos, coin)
+	local r = ensureRig(hrp)
+	if not r or not r.anchorPart or not r.linVel then return end
 
-local function stepMove(hrp, destPos, allowBudgetTP)
-	local now = os.clock()
-	local dt = math.max(now - State.LastMoveTime, 0.016)
-	local speed = effectiveSpeedCap()
-	local dd = horizDist(hrp.Position, destPos)
-	local dy = math.abs(destPos.Y - hrp.Position.Y)
+	local cap = effectiveSpeedCap()
+	r.anchorPart.CFrame = CFrame.new(destPos)
+	r.align.Enabled = true
 
-	refillBucket(dt)
-
-	if allowBudgetTP and dd <= State.TPRadius and dy <= State.FloorDeltaY and State.BucketCredit >= dd and now >= State.RollbackUntil then
-		State.BucketCredit -= dd
-		hrp.AssemblyLinearVelocity = Vector3.zero
-		hrp.CFrame = CFrame.new(destPos) * hrp.CFrame.Rotation
-		State.LastMovePos = destPos
-		State.LastMoveTime = now
-		table.insert(State.SpeedHistory, dd / dt)
-		return true
+	local delta = destPos - hrp.Position
+	local dist = delta.Magnitude
+	if dist > 0.15 then
+		local speed = math.min(dist * 6.5, cap)
+		r.linVel.VectorVelocity = delta.Unit * speed
+		r.linVel.Enabled = true
+	else
+		r.linVel.VectorVelocity = Vector3.zero
+		r.linVel.Enabled = false
 	end
 
-	local stepDist = math.min(dd, speed * math.min(dt, 0.08))
-	local dir = (destPos - hrp.Position)
-	local nextPos = dir.Magnitude > 0.05 and (hrp.Position + dir.Unit * stepDist) or destPos
-	hrp.AssemblyLinearVelocity = Vector3.zero
-	hrp.CFrame = CFrame.new(nextPos) * hrp.CFrame.Rotation
-	detectRollback(hrp, nextPos)
-	State.LastMovePos = nextPos
-	State.LastMoveTime = now
-	table.insert(State.SpeedHistory, horizDist(hrp.Position, nextPos) / dt)
-	return false
+	if State.ExpectedCoin ~= coin then
+		State.ExpectedCoin = coin
+		State.ReachedExpected = false
+	end
+	State.ExpectedPos = destPos
+	State.ExpectedAt = os.clock()
+	if horizDist(hrp.Position, destPos) <= 5.5 then
+		State.ReachedExpected = true
+	end
 end
 
-local function collectCoin(coin, part, mapName, label, allowTP)
+local function collectCoin(coin, part, mapName, label)
 	local hrp = getHRP()
 	if not hrp or not coin or not part then return false end
 
-	if State.LastTargetId == coin then
-		State.PingPongCount += 1
-	else
-		State.LastTargetId = coin
-		State.PingPongCount = 0
-	end
+	if State.LastTargetId == coin then State.PingPongCount += 1 else State.LastTargetId = coin; State.PingPongCount = 0 end
 
 	local rivals = updateRivals()
 	local nearRival = false
@@ -507,29 +562,40 @@ local function collectCoin(coin, part, mapName, label, allowTP)
 		end
 	end
 
-	local y = part.Position.Y + (State.Subterranean and nearRival and -State.SubDepth or 0.2)
-	local dest = Vector3.new(part.Position.X, y, part.Position.Z)
-
-	local deadline = os.clock() + 2.8
+	local deadline = os.clock() + 2.2
 	local collected = false
-	while State.Running and coin.Parent and os.clock() < deadline do
+	local blockedByCooldownOrQ = false
+
+	while State.Running and State.Alive and coin.Parent and os.clock() < deadline do
 		hrp = getHRP()
 		if not hrp then break end
+
+		local rawPart = getCoinPart(coin)
+		if not rawPart then
+			collected = true
+			break
+		end
+
 		local pNow = isCoinValid(coin)
-		if not pNow then collected = true; break end
+		if not pNow then
+			blockedByCooldownOrQ = true
+			break
+		end
 		part = pNow
-		dest = Vector3.new(part.Position.X, part.Position.Y + (State.Subterranean and nearRival and -State.SubDepth or 0.2), part.Position.Z)
+
+		local y = part.Position.Y + (State.Subterranean and nearRival and -State.SubDepth or 0.1)
+		local dest = Vector3.new(part.Position.X, y, part.Position.Z)
 
 		State.Status = label
 		State.TargetText = string.format("%s (%.1f)", mapName, (dest - hrp.Position).Magnitude)
 
-		stepMove(hrp, dest, allowTP)
+		stepConstraintMove(hrp, dest, coin)
 		fireTouch(part, hrp)
-		if (dest - hrp.Position).Magnitude <= 3.5 then
-			task.wait(0.03)
-			if not isCoinValid(coin) then collected = true; break end
+		if (dest - hrp.Position).Magnitude <= 4.5 then
+			task.wait(0.015)
+			if not getCoinPart(coin) then collected = true; break end
 		end
-		task.wait(0.025)
+		task.wait(0.015)
 	end
 
 	if collected then
@@ -538,11 +604,11 @@ local function collectCoin(coin, part, mapName, label, allowTP)
 		return true
 	end
 
-	if coin.Parent and getCoinPart(coin) then
-		State.Cooldowns[coin] = os.clock() + 0.55
+	if not blockedByCooldownOrQ and coin.Parent and getCoinPart(coin) then
+		State.Cooldowns[coin] = os.clock() + 0.35
 		State.StreakFail = math.min(State.StreakFail + 1, 6)
 		State.Bottleneck = "FALHA_TOQUE"
-		if State.StreakFail >= 4 then quarantineZone(part.Position, "falha_repetida") end
+		if State.StreakFail >= 5 then quarantineZone(part.Position, "falha_repetida") end
 	end
 	return false
 end
@@ -556,11 +622,18 @@ local function applySelectiveTextures()
 	end
 	Lighting.Brightness, Lighting.ClockTime, Lighting.FogEnd = 2, 14, 100000
 	Lighting.GlobalShadows = false
-	for _, d in ipairs(workspace:GetDescendants()) do
+	local desc = workspace:GetDescendants()
+	for i = 1, #desc do
+		if not State.Alive then return end
+		local d = desc[i]
 		if d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam") or d:IsA("Fire") or d:IsA("Smoke") then
 			pcall(function() d.Enabled = false end)
 		elseif d:IsA("BasePart") then
 			pcall(function() d.CastShadow = false; d.Reflectance = 0 end)
+		end
+		if i % 600 == 0 then
+			task.wait()
+			if not State.Alive then return end
 		end
 	end
 	State.TexturesCleared = true
@@ -577,11 +650,11 @@ end
 local function applyProfile(name)
 	State.Profile = name
 	if name == "Seguro" then
-		State.Speed, State.TPRadius, State.MaxTPChain, State.BucketMax = 20.5, 6.0, 2, 10.0
-	elseif name == "Agressivo" then
-		State.Speed, State.TPRadius, State.MaxTPChain, State.BucketMax = 24.5, 10.5, 6, 18.0
+		State.Speed, State.TPRadius, State.MaxTPChain = 22.0, 7.0, 3
+	elseif name == "Balanceado" then
+		State.Speed, State.TPRadius, State.MaxTPChain = 24.5, 9.5, 4
 	else
-		State.Speed, State.TPRadius, State.MaxTPChain, State.BucketMax = 24.0, 8.0, 4, 14.0
+		State.Speed, State.TPRadius, State.MaxTPChain = 25.0, 12.0, 6
 	end
 end
 
@@ -613,43 +686,51 @@ local VerTab = Window:Tab({ Title = "Version", Icon = "git-branch" })
 local ExpTab = Window:Tab({ Title = "Version Experimental", Icon = "flask-conical" })
 
 local statusPara = MainTab:Paragraph({ Title = "Status", Desc = "Parado | Fase: Abertura | Gargalo: OK" })
-local telePara = MainTab:Paragraph({ Title = "Telemetria", Desc = "Fila: 0 | Bucket: 6.0 | FPS: 60 | Rivals: 0" })
+local telePara = MainTab:Paragraph({ Title = "Telemetria", Desc = "Fila: 0 | Motor: LinearVelocity+Align | FPS: 60 | Rivals: 0" })
 
 MainTab:Toggle({
-	Title = "Iniciar Farm (CFrame + Orçamento X/Z)",
+	Title = "Iniciar Farm (Constraints 25 st/s)",
 	Value = false,
 	Callback = function(v)
 		State.Running = v
 		State.Status = v and "Ativo" or "Parado"
-		applyNoclip(v or State.Subterranean)
+		setCharacterNoclip(v or State.Subterranean)
+		if not v then setRigEnabled(false) end
 	end,
 })
 
 MainTab:Dropdown({
 	Title = "Perfil de Operação",
 	Values = { "Seguro", "Balanceado", "Agressivo" },
-	Value = "Balanceado",
+	Value = "Agressivo",
 	Callback = function(v) applyProfile(v) end,
 })
 
-MainTab:Slider({ Title = "Velocidade Teto (st/s)", Step = 0.5, Value = { Min = 15, Max = 24.5, Default = State.Speed }, Callback = function(v) State.Speed = math.clamp(tonumber(v) or 24, 15, 24.5) end })
-MainTab:Slider({ Title = "Raio TP Orçamento (studs)", Step = 0.5, Value = { Min = 4, Max = 12, Default = State.TPRadius }, Callback = function(v) State.TPRadius = tonumber(v) or 8 end })
-MainTab:Slider({ Title = "Cadeia Máxima (TP)", Step = 1, Value = { Min = 1, Max = 8, Default = State.MaxTPChain }, Callback = function(v) State.MaxTPChain = tonumber(v) or 4 end })
-MainTab:Toggle({ Title = "Subsolo Condicional", Value = false, Callback = function(v) State.Subterranean = v; applyNoclip(State.Running or v) end })
+MainTab:Slider({
+	Title = "Velocidade Teto (st/s)",
+	Step = 0.5,
+	Value = { Min = 15, Max = 25.0, Default = State.Speed },
+	Callback = function(v)
+		State.Speed = math.clamp(tonumber(v) or 25.0, 15, 25.0)
+	end,
+})
+MainTab:Slider({ Title = "Raio de Cadeia (studs)", Step = 0.5, Value = { Min = 4, Max = 16, Default = State.TPRadius }, Callback = function(v) State.TPRadius = tonumber(v) or 12.0 end })
+MainTab:Slider({ Title = "Cadeia Máxima", Step = 1, Value = { Min = 1, Max = 8, Default = State.MaxTPChain }, Callback = function(v) State.MaxTPChain = tonumber(v) or 6 end })
+MainTab:Toggle({ Title = "Subsolo Condicional", Value = false, Callback = function(v) State.Subterranean = v; setCharacterNoclip(State.Running or v) end })
 
 IntelTab:Toggle({ Title = "Leitura de Disputa / Corredor", Value = true, Callback = function(v) State.InterceptEnabled = v end })
-IntelTab:Slider({ Title = "Filtro de Andar ΔY", Step = 0.5, Value = { Min = 3, Max = 18, Default = State.FloorDeltaY }, Callback = function(v) State.FloorDeltaY = tonumber(v) or 7.5 end })
-IntelTab:Slider({ Title = "Piso de FPS (Degradação)", Step = 2, Value = { Min = 20, Max = 60, Default = State.FPSFloor }, Callback = function(v) State.FPSFloor = tonumber(v) or 32 end })
+IntelTab:Slider({ Title = "Filtro de Andar ΔY", Step = 0.5, Value = { Min = 3, Max = 24, Default = State.FloorDeltaY }, Callback = function(v) State.FloorDeltaY = tonumber(v) or 12.0 end })
+IntelTab:Slider({ Title = "Piso de FPS (Degradação)", Step = 2, Value = { Min = 20, Max = 60, Default = State.FPSFloor }, Callback = function(v) State.FPSFloor = tonumber(v) or 24 end })
 IntelTab:Button({ Title = "Limpar Calor & Quarentena", Callback = function() resetRoundMemory(State.MapSignature) end })
 
-PerfTab:Button({ Title = "Otimizar Texturas (Seletivo)", Callback = function() safeCall("tex", applySelectiveTextures) end })
+PerfTab:Button({ Title = "Otimizar Texturas (Seletivo)", Callback = function() task.spawn(safeCall, "tex", applySelectiveTextures) end })
 PerfTab:Button({ Title = "Resetar Iluminação", Callback = function() safeCall("light", resetLighting) end })
 
 for _, item in ipairs(VERSION_HISTORY) do
 	VerTab:Paragraph({ Title = item.ver .. " • " .. item.tag, Desc = item.notes })
 end
 
-ExpTab:Paragraph({ Title = "0.4experimental", Desc = "Ramo paralelo sem CFrame de trajeto. Mantido fora da 1stable." })
+ExpTab:Paragraph({ Title = "0.4experimental", Desc = "Ramo paralelo de referência para constraints." })
 ExpTab:Button({
 	Title = "Carregar 0.4experimental (Raw)",
 	Callback = function()
@@ -661,21 +742,67 @@ ExpTab:Button({
 	end,
 })
 
+addConn(Players.PlayerRemoving:Connect(function(plr)
+	State.RivalTracker[plr] = nil
+end))
+
+addConn(LocalPlayer.CharacterRemoving:Connect(function()
+	destroyRig()
+	table.clear(State.OrigParts)
+	State.NoclipApplied = false
+end))
+
 addConn(LocalPlayer.CharacterAdded:Connect(function(char)
+	destroyRig()
 	table.clear(State.OrigParts)
 	State.OrigHipHeight = nil
-	State.LastMovePos = nil
-	task.wait(0.3)
+	State.NoclipApplied = false
+	State.RollbackUntil = 0
+	State.ExpectedPos = nil
+	State.ExpectedCoin = nil
+	State.ReachedExpected = false
+	task.wait(0.25)
 	captureChar(char)
-	applyNoclip(State.Running or State.Subterranean)
+	setCharacterNoclip(State.Running or State.Subterranean)
+end))
+
+addConn(RunService.Stepped:Connect(function()
+	if not State.Alive then return end
+	if State.Running or State.Subterranean then
+		for part in pairs(State.OrigParts) do
+			if part and part.Parent and part:IsA("BasePart") then
+				part.CanCollide = false
+			else
+				State.OrigParts[part] = nil
+			end
+		end
+	elseif State.NoclipApplied then
+		setCharacterNoclip(false)
+	end
 end))
 
 addConn(RunService.Heartbeat:Connect(function(dt)
 	if not State.Alive then return end
 	State.FPSCurrent = dt > 0 and math.clamp(1 / dt, 1, 240) or 60
-	if State.Running or State.Subterranean then applyNoclip(true) end
-	statusPara:SetDesc(string.format("%s | Fase: %s | Gargalo: %s", State.Status, State.Phase, State.Bottleneck))
-	telePara:SetDesc(string.format("%s | Bucket: %.1f | FPS: %d | Rivals: %d", State.PlanText, State.BucketCredit, math.floor(State.FPSCurrent + 0.5), State.RivalCount))
+	local now = os.clock()
+
+	if State.Running and State.ExpectedPos and State.ReachedExpected and (now - State.ExpectedAt) <= 0.35 then
+		local hrp = getHRP()
+		if hrp and State.ExpectedCoin and State.ExpectedCoin.Parent and horizDist(hrp.Position, State.ExpectedPos) > 16.0 then
+			State.RollbackUntil = now + 1.2
+			State.StreakFail = math.min(State.StreakFail + 1, 6)
+			State.Bottleneck = "ROLLBACK"
+			State.ReachedExpected = false
+		end
+	end
+
+	if now - State.LastTelemetry >= 0.12 then
+		State.LastTelemetry = now
+		pcall(function()
+			statusPara:SetDesc(string.format("%s | Fase: %s | Gargalo: %s", State.Status, State.Phase, State.Bottleneck))
+			telePara:SetDesc(string.format("%s | Cap: %.1f | FPS: %d | Rivals: %d", State.PlanText, effectiveSpeedCap(), math.floor(State.FPSCurrent + 0.5), State.RivalCount))
+		end)
+	end
 end))
 
 local farmThread = task.spawn(function()
@@ -683,55 +810,49 @@ local farmThread = task.spawn(function()
 		safeCall("events", flushPendingEvents)
 		safeCall("prune", pruneTables)
 		if not State.Running then
-			task.wait(0.12)
+			setRigEnabled(false)
+			task.wait(0.1)
 			continue
 		end
 
 		local hrp = getHRP()
-		if not hrp then
-			task.wait(0.15)
-			continue
-		end
+		if not hrp then task.wait(0.12); continue end
 
 		locateCoinContainer(false)
 		local rivals = safeCall("rivals", updateRivals) or {}
 		local plan = safeCall("plan", planRoute, hrp.Position, rivals) or {}
 
 		if #plan == 0 then
-			local hotPos = nil
-			local bestW = 0
+			local hotPos, bestW = nil, 0
 			for _, h in pairs(State.HeatMap) do
-				if h.weight > bestW and not isQuarantined(h.pos) then
-					bestW, hotPos = h.weight, h.pos
-				end
+				if h.weight > bestW and not select(2, getQuarantinePenalty(h.pos)) then bestW, hotPos = h.weight, h.pos end
 			end
 			if not hotPos and State.MapMemory[State.MapSignature] then
 				for _, m in pairs(State.MapMemory[State.MapSignature]) do
-					if m.weight > bestW and not isQuarantined(m.pos) then
-						bestW, hotPos = m.weight, m.pos
-					end
+					if m.weight > bestW and not select(2, getQuarantinePenalty(m.pos)) then bestW, hotPos = m.weight, m.pos end
 				end
 			end
 			if hotPos then
 				State.Status = "Calor"
 				State.TargetText = "Zona quente"
-				stepMove(hrp, hotPos, false)
+				stepConstraintMove(hrp, hotPos, nil)
 			else
+				setRigEnabled(false)
 				State.Status = "Buscando"
 				State.TargetText = "Nenhum"
 			end
 			State.PlanText = "Fila: 0"
-			task.wait(0.08)
+			task.wait(0.05)
 			continue
 		end
 
 		State.PlanText = "Fila: " .. #plan
 		for idx, item in ipairs(plan) do
-			if not State.Running then break end
+			if not State.Running or not State.Alive then break end
 			local pNow = isCoinValid(item.coin)
 			if not pNow then continue end
 			local mapName = (item.coin.Parent and item.coin.Parent.Parent and item.coin.Parent.Parent.Name) or "Mapa"
-			collectCoin(item.coin, pNow, mapName, idx .. "/" .. #plan, idx > 1)
+			collectCoin(item.coin, pNow, mapName, idx .. "/" .. #plan)
 			State.PlanText = "Fila: " .. math.max(#plan - idx, 0)
 		end
 	end
@@ -741,8 +862,10 @@ _G.__RAULS_1STABLE_CLEANUP = function()
 	State.Alive = false
 	State.Running = false
 	pcall(function() task.cancel(farmThread) end)
+	clearContainerConns()
+	destroyRig()
 	for _, c in ipairs(State.Connections) do pcall(function() c:Disconnect() end) end
 	table.clear(State.Connections)
-	applyNoclip(false)
+	setCharacterNoclip(false)
 	pcall(function() Window:Destroy() end)
 end
