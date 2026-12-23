@@ -15,21 +15,31 @@ end
 local _version = "1.6.66"
 local okUI, WindUI = pcall(function()
 	local src = game:HttpGet("https://github.com/Footagesus/WindUI/releases/download/" .. _version .. "/main.lua")
+	if type(src) ~= "string" or #src == 0 then
+		error("WindUI: resposta vazia")
+	end
 	local fn = loadstring(src)
-	return fn and fn() or nil
+	if type(fn) ~= "function" then
+		error("WindUI: loadstring falhou")
+	end
+	local ui = fn()
+	if not ui then
+		error("WindUI: retorno nulo")
+	end
+	return ui
 end)
 if not okUI or not WindUI then
-	warn("[RAUⱢS] Falha ao carregar WindUI.")
+	warn("[RAUⱢS] Falha ao carregar WindUI: " .. tostring(WindUI))
 	return
 end
 
 local SCRIPT_NAME = "RAUⱢS"
 local SCRIPT_VERSION = "1stable"
-local EXP_RAW_URL = ""
+local EXP_RAW_URL = "https://raw.githubusercontent.com/sneak-peaks/mm/refs/heads/main/experimental.lua"
 
 local VERSION_HISTORY = {
-	{ ver = "1stable", tag = "LinearVelocity + AlignPosition 25 st/s", notes = "Removido MaxVelocity inválido, sem conflito de AssemblyLinearVelocity, quarentena por score e cleanup de OrigParts." },
-	{ ver = "0.4experimental", tag = "Constraints Base", notes = "Ramo paralelo de referência para constraints." },
+	{ ver = "1stable", tag = "LinearVelocity + AlignPosition 25 st/s", notes = "Loader endurecido, cleanup de CharConns/ContainerConns, restauração completa de Lighting, poda de MapMemory e telemetria de erro/alvo." },
+	{ ver = "0.4experimental", tag = "Constraints Base", notes = "Ramo paralelo de referência (AlignPosition/MaxVelocity no experimental.lua; cleanup _G.__MM2_XMAS_CLEANUP)." },
 	{ ver = "0.3stable", tag = "Legado CFrame", notes = "Versão anterior com avanço direto por CFrame." },
 }
 
@@ -64,6 +74,7 @@ local State = {
 	OrigHipHeight = nil,
 	CoinContainer = nil,
 	ContainerConns = {},
+	CharConns = {},
 	CoinSet = {},
 	PendingEvents = {},
 	Cooldowns = {},
@@ -81,6 +92,7 @@ local State = {
 	TargetText = "Nenhum",
 	PlanText = "Fila: 0",
 	RivalCount = 0,
+	LastError = "Nenhum",
 	Rig = { anchorPart = nil, att0 = nil, att1 = nil, align = nil, linVel = nil },
 }
 
@@ -89,17 +101,30 @@ local function addConn(c)
 	return c
 end
 
-local function clearContainerConns()
-	for _, c in ipairs(State.ContainerConns) do
-		pcall(function() c:Disconnect() end)
+local function disconnectList(list)
+	if type(list) ~= "table" then return end
+	for i = #list, 1, -1 do
+		local c = list[i]
+		list[i] = nil
+		if c then
+			pcall(function() c:Disconnect() end)
+		end
 	end
-	table.clear(State.ContainerConns)
+end
+
+local function clearContainerConns()
+	disconnectList(State.ContainerConns)
+end
+
+local function clearCharConns()
+	disconnectList(State.CharConns)
 end
 
 local function safeCall(tag, fn, ...)
 	local ok, res = pcall(fn, ...)
 	if not ok then
 		State.Bottleneck = "ERR:" .. tag
+		State.LastError = tostring(tag) .. ": " .. tostring(res)
 		return nil
 	end
 	return res
@@ -190,15 +215,17 @@ end
 
 local function captureChar(char)
 	if not char then return end
+	clearCharConns()
 	table.clear(State.OrigParts)
 	local hum = getHum(char)
 	if hum and not State.OrigHipHeight then State.OrigHipHeight = hum.HipHeight end
 	for _, d in ipairs(char:GetDescendants()) do
 		if d:IsA("BasePart") then
 			State.OrigParts[d] = d.CanCollide
-			d.Destroying:Connect(function()
+			local conn = d.Destroying:Connect(function()
 				State.OrigParts[d] = nil
 			end)
+			table.insert(State.CharConns, conn)
 		end
 	end
 end
@@ -316,6 +343,7 @@ end
 local function flushPendingEvents()
 	local n = #State.PendingEvents
 	if n == 0 then return end
+	local now = os.clock()
 	local limit = math.min(n, 96)
 	for i = 1, limit do
 		local ev = State.PendingEvents[i]
@@ -325,10 +353,10 @@ local function flushPendingEvents()
 			local part = getCoinPart(coin)
 			if part then
 				local k = cellKey(part.Position, 12)
-				local h = State.HeatMap[k] or { pos = part.Position, weight = 0, t = os.clock() }
+				local h = State.HeatMap[k] or { pos = part.Position, weight = 0, t = now }
 				h.pos = part.Position
 				h.weight = math.min(h.weight + 1.5, 20)
-				h.t = os.clock()
+				h.t = now
 				State.HeatMap[k] = h
 				recordMapMemory(State.MapSignature, part.Position)
 			end
@@ -403,6 +431,27 @@ local function pruneTables()
 	end
 	for k, q in pairs(State.SpatialQuarantine) do
 		if now >= q.untilTime then State.SpatialQuarantine[k] = nil end
+	end
+	-- Poda de memória de mapa por idade para evitar crescimento ilimitado entre rounds.
+	for sig, bucket in pairs(State.MapMemory) do
+		if type(bucket) ~= "table" then
+			State.MapMemory[sig] = nil
+		else
+			local hasAny = false
+			for k, entry in pairs(bucket) do
+				local last = entry and entry.last or 0
+				local age = now - last
+				local weight = entry and entry.weight or 0
+				if age > 600 or weight <= 0 then
+					bucket[k] = nil
+				else
+					hasAny = true
+				end
+			end
+			if not hasAny then
+				State.MapMemory[sig] = nil
+			end
+		end
 	end
 end
 
@@ -614,10 +663,15 @@ local function collectCoin(coin, part, mapName, label)
 end
 
 local function applySelectiveTextures()
+	if State.TexturesCleared then return end
 	if not State.OrigLighting then
 		State.OrigLighting = {
-			Brightness = Lighting.Brightness, ClockTime = Lighting.ClockTime, FogEnd = Lighting.FogEnd,
-			Ambient = Lighting.Ambient, OutdoorAmbient = Lighting.OutdoorAmbient, GlobalShadows = Lighting.GlobalShadows,
+			Brightness = Lighting.Brightness,
+			ClockTime = Lighting.ClockTime,
+			FogEnd = Lighting.FogEnd,
+			Ambient = Lighting.Ambient,
+			OutdoorAmbient = Lighting.OutdoorAmbient,
+			GlobalShadows = Lighting.GlobalShadows,
 		}
 	end
 	Lighting.Brightness, Lighting.ClockTime, Lighting.FogEnd = 2, 14, 100000
@@ -686,7 +740,7 @@ local VerTab = Window:Tab({ Title = "Version", Icon = "git-branch" })
 local ExpTab = Window:Tab({ Title = "Version Experimental", Icon = "flask-conical" })
 
 local statusPara = MainTab:Paragraph({ Title = "Status", Desc = "Parado | Fase: Abertura | Gargalo: OK" })
-local telePara = MainTab:Paragraph({ Title = "Telemetria", Desc = "Fila: 0 | Motor: LinearVelocity+Align | FPS: 60 | Rivals: 0" })
+local telePara = MainTab:Paragraph({ Title = "Telemetria", Desc = "Fila: 0 | Alvo: Nenhum | Cap: 25.0 | FPS: 60 | Rivals: 0 | Erro: Nenhum" })
 
 MainTab:Toggle({
 	Title = "Iniciar Farm (Constraints 25 st/s)",
@@ -730,15 +784,46 @@ for _, item in ipairs(VERSION_HISTORY) do
 	VerTab:Paragraph({ Title = item.ver .. " • " .. item.tag, Desc = item.notes })
 end
 
-ExpTab:Paragraph({ Title = "0.4experimental", Desc = "Ramo paralelo de referência para constraints." })
+ExpTab:Paragraph({ Title = "0.4experimental (referência remota)", Desc = "Ramo paralelo não lido/garantido localmente além do raw; usa AlignPosition com MaxVelocity e cleanup _G.__MM2_XMAS_CLEANUP. Carregue apenas se quiser testar (pode conflitar com este motor)." })
 ExpTab:Button({
 	Title = "Carregar 0.4experimental (Raw)",
 	Callback = function()
+		if type(game.HttpGet) ~= "function" then
+			WindUI:Notify({ Title = "Sem HttpGet", Content = "O executor não expõe game:HttpGet().", Duration = 4 })
+			return
+		end
 		if EXP_RAW_URL == "" then
 			WindUI:Notify({ Title = "Raw não configurada", Content = "Defina EXP_RAW_URL no topo.", Duration = 3 })
 			return
 		end
-		pcall(function() loadstring(game:HttpGet(EXP_RAW_URL .. "?t=" .. tostring(os.time())))() end)
+		task.spawn(function()
+			local okGet, src = pcall(function()
+				return game:HttpGet(EXP_RAW_URL .. "?t=" .. tostring(os.time()))
+			end)
+			if not okGet or type(src) ~= "string" or #src == 0 then
+				warn("[RAUⱢS] Falha ao baixar experimental.lua: " .. tostring(src))
+				WindUI:Notify({ Title = "Falha no download", Content = "Não foi possível baixar o experimental.lua.", Duration = 4 })
+				return
+			end
+			local fn, loadErr = loadstring(src)
+			if type(fn) ~= "function" then
+				warn("[RAUⱢS] loadstring falhou no experimental.lua: " .. tostring(loadErr))
+				WindUI:Notify({ Title = "Falha no loadstring", Content = tostring(loadErr), Duration = 4 })
+				return
+			end
+			if not State.Alive then
+				warn("[RAUⱢS] Abortado: estado não vivo antes de executar experimental.lua.")
+				return
+			end
+			-- Para evitar conflito de escrita simultânea no HRP, pare e faça cleanup local antes.
+			State.Running = false
+			setRigEnabled(false)
+			local okRun, runErr = pcall(fn)
+			if not okRun then
+				warn("[RAUⱢS] Erro ao executar experimental.lua: " .. tostring(runErr))
+				WindUI:Notify({ Title = "Erro na execução", Content = tostring(runErr), Duration = 5 })
+			end
+		end)
 	end,
 })
 
@@ -747,12 +832,14 @@ addConn(Players.PlayerRemoving:Connect(function(plr)
 end))
 
 addConn(LocalPlayer.CharacterRemoving:Connect(function()
+	clearCharConns()
 	destroyRig()
 	table.clear(State.OrigParts)
 	State.NoclipApplied = false
 end))
 
 addConn(LocalPlayer.CharacterAdded:Connect(function(char)
+	clearCharConns()
 	destroyRig()
 	table.clear(State.OrigParts)
 	State.OrigHipHeight = nil
@@ -762,6 +849,7 @@ addConn(LocalPlayer.CharacterAdded:Connect(function(char)
 	State.ExpectedCoin = nil
 	State.ReachedExpected = false
 	task.wait(0.25)
+	if not State.Alive then return end
 	captureChar(char)
 	setCharacterNoclip(State.Running or State.Subterranean)
 end))
@@ -800,7 +888,7 @@ addConn(RunService.Heartbeat:Connect(function(dt)
 		State.LastTelemetry = now
 		pcall(function()
 			statusPara:SetDesc(string.format("%s | Fase: %s | Gargalo: %s", State.Status, State.Phase, State.Bottleneck))
-			telePara:SetDesc(string.format("%s | Cap: %.1f | FPS: %d | Rivals: %d", State.PlanText, effectiveSpeedCap(), math.floor(State.FPSCurrent + 0.5), State.RivalCount))
+			telePara:SetDesc(string.format("%s | Alvo: %s | Cap: %.1f | FPS: %d | Rivals: %d | Erro: %s", State.PlanText, State.TargetText or "Nenhum", effectiveSpeedCap(), math.floor(State.FPSCurrent + 0.5), State.RivalCount, State.LastError or "Nenhum"))
 		end)
 	end
 end))
@@ -859,13 +947,18 @@ local farmThread = task.spawn(function()
 end)
 
 _G.__RAULS_1STABLE_CLEANUP = function()
+	if not State.Alive then return end
 	State.Alive = false
 	State.Running = false
 	pcall(function() task.cancel(farmThread) end)
 	clearContainerConns()
+	clearCharConns()
+	disconnectList(State.Connections)
 	destroyRig()
-	for _, c in ipairs(State.Connections) do pcall(function() c:Disconnect() end) end
-	table.clear(State.Connections)
 	setCharacterNoclip(false)
+	safeCall("light", resetLighting)
+	table.clear(State.OrigParts)
+	table.clear(State.CoinSet)
+	table.clear(State.PendingEvents)
 	pcall(function() Window:Destroy() end)
 end
