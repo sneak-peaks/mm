@@ -93,6 +93,7 @@ local State = {
 	PlanText = "Fila: 0",
 	RivalCount = 0,
 	LastError = "Nenhum",
+	LastSafePos = nil,
 	Rig = { anchorPart = nil, att0 = nil, att1 = nil, align = nil, linVel = nil },
 }
 
@@ -247,12 +248,15 @@ local function setCharacterNoclip(active)
 	local hum = getHum(char)
 	if hum then
 		if active then
-			if hum:GetState() ~= Enum.HumanoidStateType.Physics then
-				pcall(function() hum:ChangeState(Enum.HumanoidStateType.Physics) end)
+			-- Noclip suave: manter estado físico controlado sem jogar o boneco em Physics (que pode derrubar).
+			-- O movimento é comandado pelo rig (AlignPosition/LinearVelocity) no HRP.
+			local st = hum:GetState()
+			if st ~= Enum.HumanoidStateType.Running and st ~= Enum.HumanoidStateType.RunningNoPhysics and st ~= Enum.HumanoidStateType.Swimming then
+				pcall(function() hum:ChangeState(Enum.HumanoidStateType.RunningNoPhysics) end)
 			end
 		elseif State.NoclipApplied then
 			if State.OrigHipHeight then hum.HipHeight = State.OrigHipHeight end
-			pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+			pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end)
 		end
 	end
 	State.NoclipApplied = active
@@ -271,6 +275,7 @@ local function resetRoundMemory(sig)
 	State.ExpectedPos = nil
 	State.ExpectedCoin = nil
 	State.ReachedExpected = false
+	State.LastSafePos = nil
 end
 
 local function recordMapMemory(sig, pos)
@@ -566,15 +571,134 @@ local function fireTouch(a, b)
 	end
 end
 
+local function isSafeAnchorPart(part)
+	if not part or not part.Parent or not part:IsA("BasePart") then return false end
+	if not part.CanCollide then return false end
+	if part.Transparency >= 0.95 then return false end
+	local n = string.lower(part.Name or "")
+	if n:find("coin", 1, true) then return false end
+	return true
+end
+
+local function findSafeGroundY(x, z, refY)
+	-- Raycast para baixo a partir de cima da referência para achar chão real.
+	local ok, y, inst = pcall(function()
+		local origin = Vector3.new(x, (refY or 0) + 60, z)
+		local dir = Vector3.new(0, -220, 0)
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		local char = getChar()
+		local exclude = {}
+		local anchor = State.Rig and State.Rig.anchorPart
+		if anchor then table.insert(exclude, anchor) end
+		if char then table.insert(exclude, char) end
+		params.FilterDescendantsInstances = exclude
+		params.IgnoreWater = true
+		local res = workspace:Raycast(origin, dir, params)
+		if res and res.Position and isSafeAnchorPart(res.Instance) then
+			return res.Position.Y, res.Instance
+		end
+		return nil, nil
+	end)
+	if ok then
+		return y, inst
+	end
+	return nil, nil
+end
+
+local function getSafeDestination(targetPos, nearRival)
+	local hrp = getHRP()
+	local refY = (hrp and hrp.Position.Y) or targetPos.Y
+	local groundY = findSafeGroundY(targetPos.X, targetPos.Z, math.max(refY, targetPos.Y))
+	-- Sem chão detectado: não mergulhar no void; segue na altura atual (ou última segura).
+	if not groundY then
+		local safeY = refY
+		if State.LastSafePos then safeY = State.LastSafePos.Y end
+		if hrp then safeY = math.max(safeY, hrp.Position.Y) end
+		return Vector3.new(targetPos.X, safeY, targetPos.Z), false
+	end
+
+	local minY = groundY + 3.2
+	local y
+	if State.Subterranean and nearRival then
+		-- Subsolo condicional: apenas pequeno offset, NUNCA abaixo do chão detectado.
+		y = math.max(minY, targetPos.Y - math.min(State.SubDepth, 2.0))
+	else
+		y = math.max(minY, targetPos.Y + 0.2)
+	end
+	-- Limita desvio vertical absurdo em relação à referência (evita teleporte para fora do mapa).
+	local maxStep = 45
+	if y > refY + maxStep then y = refY + maxStep end
+	if y < refY - maxStep then y = refY - maxStep end
+	-- Garantia final: nunca abaixo do chão.
+	y = math.max(y, minY)
+	return Vector3.new(targetPos.X, y, targetPos.Z), true
+end
+
+local function recordSafePos(hrp)
+	if not hrp or not hrp.Parent then return end
+	-- Só registra posição como segura quando há chão sob o HRP (evita salvar posição no void).
+	local groundY = findSafeGroundY(hrp.Position.X, hrp.Position.Z, hrp.Position.Y)
+	if groundY and (hrp.Position.Y - groundY) >= -2 and (hrp.Position.Y - groundY) <= 80 then
+		-- Guarda levemente acima do chão detectado para recuperação estável.
+		State.LastSafePos = Vector3.new(hrp.Position.X, math.max(hrp.Position.Y, groundY + 3), hrp.Position.Z)
+	end
+end
+
+local function recoverFromVoid(hrp)
+	if not hrp or not hrp.Parent then return false end
+	local groundY = select(1, findSafeGroundY(hrp.Position.X, hrp.Position.Z, hrp.Position.Y))
+	local fellBelowGround = groundY and (hrp.Position.Y < groundY - 6)
+	local fellToVoid = hrp.Position.Y < -200
+	-- Sem chão detectado (void/atravessou mapa): recupera por queda relativa ou limiar seguro.
+	local fellNoGround = (not groundY) and (
+		(State.LastSafePos and hrp.Position.Y < (State.LastSafePos.Y - 35))
+		or ((not State.LastSafePos) and hrp.Position.Y < -50)
+		or (hrp.Position.Y < -80)
+	)
+	if not (fellBelowGround or fellToVoid or fellNoGround) then return false end
+
+	local safe = State.LastSafePos
+	if safe then
+		local safeGround = select(1, findSafeGroundY(safe.X, safe.Z, safe.Y))
+		local y = ((safeGround or safe.Y) + 5)
+		hrp.CFrame = CFrame.new(safe.X, y, safe.Z)
+	else
+		-- Sem posição segura conhecida: tenta chão no XZ atual; senão sobe alto para reaparecer sobre o mapa.
+		local baseY = groundY and (groundY + 8) or 120
+		hrp.CFrame = CFrame.new(hrp.Position.X, baseY, hrp.Position.Z)
+	end
+	pcall(function()
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.AssemblyAngularVelocity = Vector3.zero
+	end)
+	setRigEnabled(false)
+	State.Bottleneck = "RECUPERACAO_VOID"
+	State.LastError = "Queda/void detectado: reposicionado para posição segura"
+	return true
+end
+
 local function stepConstraintMove(hrp, destPos, coin)
 	local r = ensureRig(hrp)
 	if not r or not r.anchorPart or not r.linVel then return end
 
+	-- Não aplicar movimento enquanto caindo sem controle; recuperação cuida disso.
+	if recoverFromVoid(hrp) then return end
+
 	local cap = effectiveSpeedCap()
-	r.anchorPart.CFrame = CFrame.new(destPos)
+	local safeDest = destPos
+	-- Clamp defensivo final: nunca posicionar anchor abaixo do chão conhecido.
+	local groundY = findSafeGroundY(destPos.X, destPos.Z, math.max(hrp.Position.Y, destPos.Y))
+	if groundY then
+		local minY = groundY + 3.0
+		if safeDest.Y < minY then
+			safeDest = Vector3.new(safeDest.X, minY, safeDest.Z)
+		end
+	end
+	r.anchorPart.CFrame = CFrame.new(safeDest)
 	r.align.Enabled = true
 
-	local delta = destPos - hrp.Position
+	local delta = safeDest - hrp.Position
 	local dist = delta.Magnitude
 	if dist > 0.15 then
 		local speed = math.min(dist * 6.5, cap)
@@ -589,9 +713,9 @@ local function stepConstraintMove(hrp, destPos, coin)
 		State.ExpectedCoin = coin
 		State.ReachedExpected = false
 	end
-	State.ExpectedPos = destPos
+	State.ExpectedPos = safeDest
 	State.ExpectedAt = os.clock()
-	if horizDist(hrp.Position, destPos) <= 5.5 then
+	if horizDist(hrp.Position, safeDest) <= 5.5 then
 		State.ReachedExpected = true
 	end
 end
@@ -632,8 +756,8 @@ local function collectCoin(coin, part, mapName, label)
 		end
 		part = pNow
 
-		local y = part.Position.Y + (State.Subterranean and nearRival and -State.SubDepth or 0.1)
-		local dest = Vector3.new(part.Position.X, y, part.Position.Z)
+		local rawDest = Vector3.new(part.Position.X, part.Position.Y, part.Position.Z)
+		local dest = getSafeDestination(rawDest, nearRival)
 
 		State.Status = label
 		State.TargetText = string.format("%s (%.1f)", mapName, (dest - hrp.Position).Magnitude)
@@ -748,8 +872,27 @@ MainTab:Toggle({
 	Callback = function(v)
 		State.Running = v
 		State.Status = v and "Ativo" or "Parado"
-		setCharacterNoclip(v or State.Subterranean)
-		if not v then setRigEnabled(false) end
+		local hrp0 = getHRP()
+		if hrp0 then recordSafePos(hrp0) end
+		-- Noclip só durante farm ativo (evita cair pelo mapa ao alternar subsolo parado).
+		setCharacterNoclip(v)
+		local hrp = getHRP()
+		if hrp then
+			recordSafePos(hrp)
+			if v then
+				-- Segura imediatamente para não cair no primeiro frame com noclip ativo.
+				local hold = getSafeDestination(hrp.Position, false)
+				stepConstraintMove(hrp, hold, nil)
+			else
+				pcall(function()
+					hrp.AssemblyLinearVelocity = Vector3.zero
+					hrp.AssemblyAngularVelocity = Vector3.zero
+				end)
+			end
+		end
+		if not v then
+			setRigEnabled(false)
+		end
 	end,
 })
 
@@ -770,7 +913,7 @@ MainTab:Slider({
 })
 MainTab:Slider({ Title = "Raio de Cadeia (studs)", Step = 0.5, Value = { Min = 4, Max = 16, Default = State.TPRadius }, Callback = function(v) State.TPRadius = tonumber(v) or 12.0 end })
 MainTab:Slider({ Title = "Cadeia Máxima", Step = 1, Value = { Min = 1, Max = 8, Default = State.MaxTPChain }, Callback = function(v) State.MaxTPChain = tonumber(v) or 6 end })
-MainTab:Toggle({ Title = "Subsolo Condicional", Value = false, Callback = function(v) State.Subterranean = v; setCharacterNoclip(State.Running or v) end })
+MainTab:Toggle({ Title = "Subsolo Condicional (apenas no farm, anti-void)", Value = false, Callback = function(v) State.Subterranean = v; setCharacterNoclip(State.Running) end })
 
 IntelTab:Toggle({ Title = "Leitura de Disputa / Corredor", Value = true, Callback = function(v) State.InterceptEnabled = v end })
 IntelTab:Slider({ Title = "Filtro de Andar ΔY", Step = 0.5, Value = { Min = 3, Max = 24, Default = State.FloorDeltaY }, Callback = function(v) State.FloorDeltaY = tonumber(v) or 12.0 end })
@@ -848,15 +991,18 @@ addConn(LocalPlayer.CharacterAdded:Connect(function(char)
 	State.ExpectedPos = nil
 	State.ExpectedCoin = nil
 	State.ReachedExpected = false
+	State.LastSafePos = nil
 	task.wait(0.25)
 	if not State.Alive then return end
 	captureChar(char)
-	setCharacterNoclip(State.Running or State.Subterranean)
+	-- Noclip só quando farm ativo (subsolo sozinho não deve causar queda pelo mapa).
+	setCharacterNoclip(State.Running)
 end))
 
 addConn(RunService.Stepped:Connect(function()
 	if not State.Alive then return end
-	if State.Running or State.Subterranean then
+	-- Noclip SOMENTE com farm ativo. Subsolo sozinho não desativa colisão (evita cair pelo mapa).
+	if State.Running then
 		for part in pairs(State.OrigParts) do
 			if part and part.Parent and part:IsA("BasePart") then
 				part.CanCollide = false
@@ -874,8 +1020,18 @@ addConn(RunService.Heartbeat:Connect(function(dt)
 	State.FPSCurrent = dt > 0 and math.clamp(1 / dt, 1, 240) or 60
 	local now = os.clock()
 
+	local hrp = getHRP()
+	if hrp then
+		-- Guarda posição segura periodicamente e recupera de void/queda sob o mapa.
+		recordSafePos(hrp)
+		if recoverFromVoid(hrp) then
+			State.ExpectedPos = nil
+			State.ExpectedCoin = nil
+			State.ReachedExpected = false
+		end
+	end
+
 	if State.Running and State.ExpectedPos and State.ReachedExpected and (now - State.ExpectedAt) <= 0.35 then
-		local hrp = getHRP()
 		if hrp and State.ExpectedCoin and State.ExpectedCoin.Parent and horizDist(hrp.Position, State.ExpectedPos) > 16.0 then
 			State.RollbackUntil = now + 1.2
 			State.StreakFail = math.min(State.StreakFail + 1, 6)
@@ -921,13 +1077,16 @@ local farmThread = task.spawn(function()
 				end
 			end
 			if hotPos then
+				local safeHot = getSafeDestination(hotPos, false)
 				State.Status = "Calor"
 				State.TargetText = "Zona quente"
-				stepConstraintMove(hrp, hotPos, nil)
+				stepConstraintMove(hrp, safeHot, nil)
 			else
-				setRigEnabled(false)
+				-- Sem alvo: segura posição segura (não desabilitar rig com noclip ativo, senão cai pelo mapa).
+				local holdPos = getSafeDestination(hrp.Position, false)
 				State.Status = "Buscando"
 				State.TargetText = "Nenhum"
+				stepConstraintMove(hrp, holdPos, nil)
 			end
 			State.PlanText = "Fila: 0"
 			task.wait(0.05)
@@ -960,5 +1119,6 @@ _G.__RAULS_1STABLE_CLEANUP = function()
 	table.clear(State.OrigParts)
 	table.clear(State.CoinSet)
 	table.clear(State.PendingEvents)
+	State.LastSafePos = nil
 	pcall(function() Window:Destroy() end)
 end
