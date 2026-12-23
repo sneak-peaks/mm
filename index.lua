@@ -50,6 +50,9 @@ local State = {
 	TPRadius = 12.0,
 	MaxTPChain = 6,
 	ClusterRadius = 12.0,
+	TPEnabled = true,
+	TPCooldown = 0.12,
+	LastTPTime = 0,
 	InterceptEnabled = true,
 	Subterranean = false,
 	SubDepth = 3.8,
@@ -570,6 +573,29 @@ local function fireTouch(a, b)
 	end
 end
 
+local function canUseTP(dist)
+	if not State.TPEnabled then return false end
+	if (os.clock() - State.LastTPTime) < State.TPCooldown then return false end
+	-- TP só para "pulo curto" entre moedas próximas (script vs script).
+	return dist <= math.clamp(State.TPRadius, 4, 16)
+end
+
+local function doShortTP(hrp, destPos)
+	if not hrp or not hrp.Parent then return false end
+	pcall(function()
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.AssemblyAngularVelocity = Vector3.zero
+		hrp.CFrame = CFrame.new(destPos)
+	end)
+	-- Mantém âncora sincronizada para quando voltar ao voo.
+	local r = State.Rig
+	if r and r.anchorPart and r.anchorPart.Parent then
+		pcall(function() r.anchorPart.CFrame = CFrame.new(destPos) end)
+	end
+	State.LastTPTime = os.clock()
+	return true
+end
+
 local function stepConstraintMove(hrp, destPos, coin)
 	local r = ensureRig(hrp)
 	if not r or not r.anchorPart or not r.linVel then return end
@@ -600,7 +626,7 @@ local function stepConstraintMove(hrp, destPos, coin)
 	end
 end
 
-local function collectCoin(coin, part, mapName, label)
+local function collectCoin(coin, part, mapName, label, indexInPlan)
 	local hrp = getHRP()
 	if not hrp or not coin or not part then return false end
 
@@ -638,17 +664,38 @@ local function collectCoin(coin, part, mapName, label)
 
 		local y = part.Position.Y + (State.Subterranean and nearRival and -math.min(State.SubDepth, 2.0) or 0.2)
 		local dest = Vector3.new(part.Position.X, y, part.Position.Z)
+		local dist = (dest - hrp.Position).Magnitude
+		local hDist = horizDist(hrp.Position, dest)
 
-		State.Status = label
-		State.TargetText = string.format("%s (%.1f)", mapName, (dest - hrp.Position).Magnitude)
+		-- Decisão TP vs voo (script vs script):
+		-- TP curto quando a próxima moeda está perto (cadeia) e cooldown ok.
+		-- Voo (constraints) quando está longe/alto demais, ou quando TP não compensa.
+		local closeEnoughForTP = canUseTP(hDist) and math.abs(dest.Y - hrp.Position.Y) <= (State.FloorDeltaY + 2)
+		local useTP = (indexInPlan or 1) > 1 and closeEnoughForTP
+		if not useTP and nearRival and hDist <= 7.5 and closeEnoughForTP then
+			useTP = true -- disputa perto: pulo curto para não ficar pra trás
+		end
+		-- Se estiver muito perto, TP é mais rápido que acelerar o constraint.
+		if not useTP and hDist <= 6 and closeEnoughForTP then
+			useTP = true
+		end
 
-		stepConstraintMove(hrp, dest, coin)
+		State.Status = (useTP and ("TP " .. label)) or ("Voo " .. label)
+		State.TargetText = string.format("%s (%.1f)%s", mapName, dist, useTP and " TP" or " FLY")
+
+		if useTP then
+			setRigEnabled(false)
+			doShortTP(hrp, dest)
+		else
+			stepConstraintMove(hrp, dest, coin)
+		end
+
 		fireTouch(part, hrp)
 		if (dest - hrp.Position).Magnitude <= 4.5 then
 			task.wait(0.015)
 			if not getCoinPart(coin) then collected = true; break end
 		end
-		task.wait(0.015)
+		task.wait(useTP and 0.03 or 0.015)
 	end
 
 	if collected then
@@ -744,7 +791,7 @@ local VerTab = Window:Tab({ Title = "Version", Icon = "git-branch" })
 local ExpTab = Window:Tab({ Title = "Version Experimental", Icon = "flask-conical" })
 
 local statusPara = MainTab:Paragraph({ Title = "Status", Desc = "Parado | Fase: Abertura | Gargalo: OK" })
-local telePara = MainTab:Paragraph({ Title = "Telemetria", Desc = "Fila: 0 | Alvo: Nenhum | Cap: 25.0 | FPS: 60 | Rivals: 0 | Erro: Nenhum" })
+local telePara = MainTab:Paragraph({ Title = "Telemetria", Desc = "Fila: 0 | Modo: Voo | Alvo: Nenhum | Cap: 25.0 | FPS: 60 | Rivals: 0 | Erro: Nenhum" })
 
 MainTab:Toggle({
 	Title = "Iniciar Farm (Constraints 25 st/s)",
@@ -781,8 +828,9 @@ MainTab:Slider({
 		State.Speed = math.clamp(tonumber(v) or 25.0, 15, 25.0)
 	end,
 })
-MainTab:Slider({ Title = "Raio de Cadeia (studs)", Step = 0.5, Value = { Min = 4, Max = 16, Default = State.TPRadius }, Callback = function(v) State.TPRadius = tonumber(v) or 12.0 end })
+MainTab:Slider({ Title = "Raio de Cadeia/TP (studs)", Step = 0.5, Value = { Min = 4, Max = 16, Default = State.TPRadius }, Callback = function(v) State.TPRadius = tonumber(v) or 12.0 end })
 MainTab:Slider({ Title = "Cadeia Máxima", Step = 1, Value = { Min = 1, Max = 8, Default = State.MaxTPChain }, Callback = function(v) State.MaxTPChain = tonumber(v) or 6 end })
+MainTab:Toggle({ Title = "TP curto em moedas próximas (cadeia)", Value = true, Callback = function(v) State.TPEnabled = v end })
 MainTab:Toggle({ Title = "Subsolo Condicional (apenas no farm)", Value = false, Callback = function(v) State.Subterranean = v; setCharacterNoclip(State.Running and not State.Waiting) end })
 
 IntelTab:Toggle({ Title = "Leitura de Disputa / Corredor", Value = true, Callback = function(v) State.InterceptEnabled = v end })
@@ -894,7 +942,7 @@ addConn(RunService.Heartbeat:Connect(function(dt)
 		State.LastTelemetry = now
 		pcall(function()
 			statusPara:SetDesc(string.format("%s | Fase: %s | Gargalo: %s", State.Status, State.Phase, State.Bottleneck))
-			telePara:SetDesc(string.format("%s | Alvo: %s | Cap: %.1f | FPS: %d | Rivals: %d | Erro: %s", State.PlanText, State.TargetText or "Nenhum", effectiveSpeedCap(), math.floor(State.FPSCurrent + 0.5), State.RivalCount, State.LastError or "Nenhum"))
+			telePara:SetDesc(string.format("%s | %s | Alvo: %s | Cap: %.1f | FPS: %d | Rivals: %d | Erro: %s", State.PlanText, (State.Status or ""):find("TP", 1, true) and "Modo: TP" or "Modo: Voo", State.TargetText or "Nenhum", effectiveSpeedCap(), math.floor(State.FPSCurrent + 0.5), State.RivalCount, State.LastError or "Nenhum"))
 		end)
 	end
 end))
@@ -950,7 +998,7 @@ local farmThread = task.spawn(function()
 			local pNow = isCoinValid(item.coin)
 			if not pNow then continue end
 			local mapName = (item.coin.Parent and item.coin.Parent.Parent and item.coin.Parent.Parent.Name) or "Mapa"
-			collectCoin(item.coin, pNow, mapName, idx .. "/" .. #plan)
+			collectCoin(item.coin, pNow, mapName, idx .. "/" .. #plan, idx)
 			State.PlanText = "Fila: " .. math.max(#plan - idx, 0)
 		end
 	end
